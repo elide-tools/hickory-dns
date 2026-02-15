@@ -46,7 +46,7 @@ impl DnsExchange {
     /// * `stream` - the established IO stream for communication
     pub fn from_stream<S, TE>(stream: S) -> (Self, DnsExchangeBackground<S, TE>)
     where
-        S: DnsRequestSender + 'static + Send + Unpin,
+        S: DnsRequestSender + 'static + Unpin,
     {
         let (sender, outbound_messages) = mpsc::channel(CHANNEL_BUFFER_SIZE);
         let message_sender = BufDnsRequestStreamHandle { sender };
@@ -61,7 +61,7 @@ impl DnsExchange {
         sender: BufDnsRequestStreamHandle,
     ) -> (Self, DnsExchangeBackground<S, TE>)
     where
-        S: DnsRequestSender + 'static + Send + Unpin,
+        S: DnsRequestSender + 'static + Unpin,
     {
         let background = DnsExchangeBackground {
             io_stream: stream,
@@ -78,8 +78,8 @@ impl DnsExchange {
     #[cfg(feature = "std")]
     pub fn connect<F, S, TE>(connect_future: F) -> DnsExchangeConnect<F, S, TE>
     where
-        F: Future<Output = Result<S, ProtoError>> + 'static + Send + Unpin,
-        S: DnsRequestSender + 'static + Send + Unpin,
+        F: Future<Output = Result<S, ProtoError>> + 'static + Unpin,
+        S: DnsRequestSender + 'static + Unpin,
         TE: Time + Unpin,
     {
         let (sender, outbound_messages) = mpsc::channel(CHANNEL_BUFFER_SIZE);
@@ -91,8 +91,8 @@ impl DnsExchange {
     /// Returns a future that returns an error immediately.
     pub fn error<F, S, TE>(error: ProtoError) -> DnsExchangeConnect<F, S, TE>
     where
-        F: Future<Output = Result<S, ProtoError>> + 'static + Send + Unpin,
-        S: DnsRequestSender + 'static + Send + Unpin,
+        F: Future<Output = Result<S, ProtoError>> + 'static + Unpin,
+        S: DnsRequestSender + 'static + Unpin,
         TE: Time + Unpin,
     {
         DnsExchangeConnect(DnsExchangeConnectInner::Error(error))
@@ -111,7 +111,7 @@ impl Clone for DnsExchange {
 impl DnsHandle for DnsExchange {
     type Response = DnsExchangeSend;
 
-    fn send<R: Into<DnsRequest> + Unpin + Send + 'static>(&self, request: R) -> Self::Response {
+    fn send<R: Into<DnsRequest> + Unpin + 'static>(&self, request: R) -> Self::Response {
         DnsExchangeSend {
             result: self.sender.send(request),
             _sender: self.sender.clone(), // TODO: this shouldn't be necessary, currently the presence of Senders is what allows the background to track current users, it generally is dropped right after send, this makes sure that there is at least one active after send
@@ -141,7 +141,7 @@ impl Stream for DnsExchangeSend {
 #[must_use = "futures do nothing unless polled"]
 pub struct DnsExchangeBackground<S, TE>
 where
-    S: DnsRequestSender + 'static + Send + Unpin,
+    S: DnsRequestSender + 'static + Unpin,
 {
     io_stream: S,
     outbound_messages: Peekable<mpsc::Receiver<OneshotDnsRequest>>,
@@ -150,7 +150,7 @@ where
 
 impl<S, TE> DnsExchangeBackground<S, TE>
 where
-    S: DnsRequestSender + 'static + Send + Unpin,
+    S: DnsRequestSender + 'static + Unpin,
 {
     fn pollable_split(&mut self) -> (&mut S, &mut Peekable<mpsc::Receiver<OneshotDnsRequest>>) {
         (&mut self.io_stream, &mut self.outbound_messages)
@@ -159,7 +159,7 @@ where
 
 impl<S, TE> Future for DnsExchangeBackground<S, TE>
 where
-    S: DnsRequestSender + 'static + Send + Unpin,
+    S: DnsRequestSender + 'static + Unpin,
     TE: Time + Unpin,
 {
     type Output = Result<(), ProtoError>;
@@ -245,13 +245,13 @@ where
 ///  the background. If returned, it must be spawned before any dns requests will function.
 pub struct DnsExchangeConnect<F, S, TE>(DnsExchangeConnectInner<F, S, TE>)
 where
-    F: Future<Output = Result<S, ProtoError>> + 'static + Send + Unpin,
+    F: Future<Output = Result<S, ProtoError>> + 'static + Unpin,
     S: DnsRequestSender + 'static,
     TE: Time + Unpin;
 
 impl<F, S, TE> DnsExchangeConnect<F, S, TE>
 where
-    F: Future<Output = Result<S, ProtoError>> + 'static + Send + Unpin,
+    F: Future<Output = Result<S, ProtoError>> + 'static + Unpin,
     S: DnsRequestSender + 'static,
     TE: Time + Unpin,
 {
@@ -271,8 +271,8 @@ where
 #[allow(clippy::type_complexity)]
 impl<F, S, TE> Future for DnsExchangeConnect<F, S, TE>
 where
-    F: Future<Output = Result<S, ProtoError>> + 'static + Send + Unpin,
-    S: DnsRequestSender + 'static + Send + Unpin,
+    F: Future<Output = Result<S, ProtoError>> + 'static + Unpin,
+    S: DnsRequestSender + 'static + Unpin,
     TE: Time + Unpin,
 {
     type Output = Result<(DnsExchange, DnsExchangeBackground<S, TE>), ProtoError>;
@@ -284,8 +284,8 @@ where
 
 enum DnsExchangeConnectInner<F, S, TE>
 where
-    F: Future<Output = Result<S, ProtoError>> + 'static + Send,
-    S: DnsRequestSender + 'static + Send,
+    F: Future<Output = Result<S, ProtoError>> + 'static,
+    S: DnsRequestSender + 'static,
     TE: Time + Unpin,
 {
     Connecting {
@@ -307,8 +307,8 @@ where
 #[allow(clippy::type_complexity)]
 impl<F, S, TE> Future for DnsExchangeConnectInner<F, S, TE>
 where
-    F: Future<Output = Result<S, ProtoError>> + 'static + Send + Unpin,
-    S: DnsRequestSender + 'static + Send + Unpin,
+    F: Future<Output = Result<S, ProtoError>> + 'static + Unpin,
+    S: DnsRequestSender + 'static + Unpin,
     TE: Time + Unpin,
 {
     type Output = Result<(DnsExchange, DnsExchangeBackground<S, TE>), ProtoError>;

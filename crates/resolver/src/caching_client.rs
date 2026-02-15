@@ -72,7 +72,7 @@ where
 
 impl<C> CachingClient<C>
 where
-    C: DnsHandle + Send + 'static,
+    C: DnsHandle + 'static,
 {
     #[doc(hidden)]
     pub fn new(max_size: usize, client: C, preserve_intermediates: bool) -> Self {
@@ -96,7 +96,7 @@ where
         &self,
         query: Query,
         options: DnsRequestOptions,
-    ) -> Pin<Box<dyn Future<Output = Result<Lookup, ResolveError>> + Send>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Lookup, ResolveError>>>> {
         Box::pin(
             Self::inner_lookup(
                 query,
@@ -503,7 +503,7 @@ enum Records {
     Exists(Vec<(Record, u32)>),
     /// Future lookup for recursive cname records
     CnameChain {
-        next: Pin<Box<dyn Future<Output = Result<Lookup, ProtoError>> + Send>>,
+        next: Pin<Box<dyn Future<Output = Result<Lookup, ProtoError>>>>,
         min_ttl: u32,
     },
 }

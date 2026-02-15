@@ -33,7 +33,7 @@ pub type GenericNameServerPool<P> = NameServerPool<GenericConnector<P>>;
 
 /// Abstract interface for mocking purpose
 #[derive(Clone)]
-pub struct NameServerPool<P: ConnectionProvider + Send + 'static> {
+pub struct NameServerPool<P: ConnectionProvider + 'static> {
     // TODO: switch to FuturesMutex (Mutex will have some undesirable locking)
     datagram_conns: Arc<[NameServer<P>]>, /* All NameServers must be the same type */
     stream_conns: Arc<[NameServer<P>]>,   /* All NameServers must be the same type */
@@ -179,7 +179,7 @@ impl<P> DnsHandle for NameServerPool<P>
 where
     P: ConnectionProvider + 'static,
 {
-    type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, ProtoError>> + Send>>;
+    type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, ProtoError>>>>;
 
     fn send<R: Into<DnsRequest>>(&self, request: R) -> Self::Response {
         let opts = self.options.clone();
@@ -329,7 +329,7 @@ where
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Local {
     #[allow(dead_code)]
-    ResolveStream(Pin<Box<dyn Stream<Item = Result<DnsResponse, ProtoError>> + Send>>),
+    ResolveStream(Pin<Box<dyn Stream<Item = Result<DnsResponse, ProtoError>>>>),
     NotMdns(DnsRequest),
 }
 
@@ -343,7 +343,7 @@ impl Local {
     /// # Panics
     ///
     /// Panics if this is in fact a Local::NotMdns
-    fn take_stream(self) -> Pin<Box<dyn Stream<Item = Result<DnsResponse, ProtoError>> + Send>> {
+    fn take_stream(self) -> Pin<Box<dyn Stream<Item = Result<DnsResponse, ProtoError>>>> {
         match self {
             Self::ResolveStream(future) => future,
             _ => panic!("non Local queries have no future, see take_message()"),

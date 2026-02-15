@@ -123,11 +123,11 @@ impl From<ProtoError> for DnsResponseStream {
 #[cfg(feature = "std")]
 impl<F> From<Pin<Box<F>>> for DnsResponseStream
 where
-    F: Future<Output = Result<DnsResponse, ProtoError>> + Send + 'static,
+    F: Future<Output = Result<DnsResponse, ProtoError>> + 'static,
 {
     fn from(f: Pin<Box<F>>) -> Self {
         Self::new(DnsResponseStreamInner::Boxed(
-            f as Pin<Box<dyn Future<Output = Result<DnsResponse, ProtoError>> + Send>>,
+            f as Pin<Box<dyn Future<Output = Result<DnsResponse, ProtoError>> >>,
         ))
     }
 }
@@ -137,12 +137,12 @@ enum DnsResponseStreamInner {
     Timeout(TimeoutFuture),
     Receiver(mpsc::Receiver<ProtoResult<DnsResponse>>),
     Error(Option<ProtoError>),
-    Boxed(Pin<Box<dyn Future<Output = Result<DnsResponse, ProtoError>> + Send>>),
+    Boxed(Pin<Box<dyn Future<Output = Result<DnsResponse, ProtoError>> >>),
 }
 
 #[cfg(feature = "std")]
 type TimeoutFuture = Pin<
-    Box<dyn Future<Output = Result<Result<DnsResponse, ProtoError>, io::Error>> + Send + 'static>,
+    Box<dyn Future<Output = Result<Result<DnsResponse, ProtoError>, io::Error>>  + 'static>,
 >;
 
 // TODO: this needs to have the IP addr of the remote system...

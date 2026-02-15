@@ -27,15 +27,15 @@ use crate::{
 const MAX_PAYLOAD_LEN: u16 = 1232;
 
 /// Implementations of Sinks for sending DNS messages
-pub trait DnsStreamHandle: 'static + Send {
+pub trait DnsStreamHandle: 'static {
     /// Sends a message to the Handle for delivery to the server.
     fn send(&mut self, buffer: SerialMessage) -> Result<(), ProtoError>;
 }
 
 /// A trait for implementing high level functions of DNS.
-pub trait DnsHandle: 'static + Clone + Send + Sync + Unpin {
+pub trait DnsHandle: 'static + Clone + Unpin {
     /// The associated response from the response stream, this should resolve to the Response messages
-    type Response: Stream<Item = Result<DnsResponse, ProtoError>> + Send + Unpin + 'static;
+    type Response: Stream<Item = Result<DnsResponse, ProtoError>> + Unpin + 'static;
 
     /// Only returns true if and only if this DNS handle is validating DNSSEC.
     ///
@@ -56,7 +56,7 @@ pub trait DnsHandle: 'static + Clone + Send + Sync + Unpin {
     /// * `request` - the fully constructed Message to send, note that most implementations of
     ///   will most likely be required to rewrite the QueryId, do no rely on that as
     ///   being stable.
-    fn send<R: Into<DnsRequest> + Unpin + Send + 'static>(&self, request: R) -> Self::Response;
+    fn send<R: Into<DnsRequest> + Unpin + 'static>(&self, request: R) -> Self::Response;
 
     /// A *classic* DNS query
     ///

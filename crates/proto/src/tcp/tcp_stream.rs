@@ -25,7 +25,7 @@ use crate::runtime::Time;
 use crate::xfer::{SerialMessage, StreamReceiver};
 
 /// Trait for TCP connection
-pub trait DnsTcpStream: AsyncRead + AsyncWrite + Unpin + Send + Sync + Sized + 'static {
+pub trait DnsTcpStream: AsyncRead + AsyncWrite + Unpin + Sized + 'static {
     /// Timer type to use with this TCP stream type
     type Time: Time;
 }
@@ -142,12 +142,12 @@ impl<S: DnsTcpStream> TcpStream<S> {
     /// * `name_server` - the IP and Port of the DNS server to connect to
     /// * `timeout` - connection timeout
     #[allow(clippy::type_complexity)]
-    pub fn with_future<F: Future<Output = Result<S, io::Error>> + Send + 'static>(
+    pub fn with_future<F: Future<Output = Result<S, io::Error>> + 'static>(
         future: F,
         name_server: SocketAddr,
         timeout: Duration,
     ) -> (
-        impl Future<Output = Result<Self, io::Error>> + Send,
+        impl Future<Output = Result<Self, io::Error>>,
         BufDnsStreamHandle,
     ) {
         let (message_sender, outbound_messages) = BufDnsStreamHandle::new(name_server);
@@ -156,7 +156,7 @@ impl<S: DnsTcpStream> TcpStream<S> {
         (stream_fut, message_sender)
     }
 
-    async fn connect_with_future<F: Future<Output = Result<S, io::Error>> + Send + 'static>(
+    async fn connect_with_future<F: Future<Output = Result<S, io::Error>> + 'static>(
         future: F,
         name_server: SocketAddr,
         timeout: Duration,

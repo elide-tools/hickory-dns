@@ -7,6 +7,7 @@
 // copied, modified, or distributed except according to those terms.
 
 #![no_std]
+#![allow(unused_assignments)]
 // LIBRARY WARNINGS
 #![warn(
     clippy::alloc_instead_of_core,

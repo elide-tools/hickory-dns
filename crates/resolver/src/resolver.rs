@@ -353,7 +353,7 @@ impl<P: ConnectionProvider> Resolver<P> {
         options: DnsRequestOptions,
     ) -> Result<L, ResolveError>
     where
-        L: From<Lookup> + Send + Sync + 'static,
+        L: From<Lookup> + 'static,
     {
         let names = self.build_names(name);
         LookupFuture::lookup_with_hosts(
@@ -461,7 +461,7 @@ where
     names: Vec<Name>,
     record_type: RecordType,
     options: DnsRequestOptions,
-    query: Pin<Box<dyn Future<Output = Result<Lookup, ResolveError>> + Send>>,
+    query: Pin<Box<dyn Future<Output = Result<Lookup, ResolveError>>>>,
 }
 
 impl<C> LookupFuture<C>
@@ -512,17 +512,17 @@ where
             ResolveError::from(ResolveErrorKind::Message("can not lookup for no names"))
         });
 
-        let query: Pin<Box<dyn Future<Output = Result<Lookup, ResolveError>> + Send>> = match name {
+        let query: Pin<Box<dyn Future<Output = Result<Lookup, ResolveError>>>> = match name {
             Ok(name) => {
                 let query = Query::query(name, record_type);
 
                 if let Some(lookup) = hosts.lookup_static_host(&query) {
-                    future::ok(lookup).boxed()
+                    future::ok(lookup).boxed_local()
                 } else {
-                    client_cache.lookup(query, options).boxed()
+                    client_cache.lookup(query, options).boxed_local()
                 }
             }
-            Err(err) => future::err(err).boxed(),
+            Err(err) => future::err(err).boxed_local(),
         };
 
         Self {
@@ -1389,7 +1389,7 @@ mod tests {
 
         fn send<R: Into<DnsRequest>>(&self, _: R) -> Self::Response {
             Box::pin(once(
-                future::ready(self.messages.lock().unwrap().pop().unwrap_or_else(empty)).boxed(),
+                future::ready(self.messages.lock().unwrap().pop().unwrap_or_else(empty)).boxed_local(),
             ))
         }
     }

@@ -24,10 +24,10 @@ use crate::udp::MAX_RECEIVE_BUFFER_SIZE;
 use crate::xfer::{BufDnsStreamHandle, SerialMessage, StreamReceiver};
 
 /// Trait for DnsUdpSocket
-#[async_trait]
+#[async_trait(?Send)]
 pub trait DnsUdpSocket
 where
-    Self: Send + Sync + Sized + Unpin,
+    Self: Sized + Unpin,
 {
     /// Time implementation used for this type
     type Time: Time;
@@ -61,7 +61,7 @@ where
 }
 
 /// Trait for UdpSocket
-#[async_trait]
+#[async_trait(?Send)]
 pub trait UdpSocket: DnsUdpSocket {
     /// setups up a "client" udp connection that will only receive packets from the associated address
     async fn connect(addr: SocketAddr) -> io::Result<Self>;
@@ -116,7 +116,7 @@ impl<P: RuntimeProvider> UdpStream<P> {
         os_port_selection: bool,
         provider: P,
     ) -> (
-        Box<dyn Future<Output = Result<Self, io::Error>> + Send + Unpin>,
+        Box<dyn Future<Output = Result<Self, io::Error>> + Unpin>,
         BufDnsStreamHandle,
     ) {
         let (message_sender, outbound_messages) = BufDnsStreamHandle::new(remote_addr);
@@ -232,7 +232,7 @@ pub(crate) struct NextRandomUdpSocket<P: RuntimeProvider> {
     /// Number of unsuccessful attempts to pick a port.
     attempted: usize,
     #[allow(clippy::type_complexity)]
-    future: Option<Pin<Box<dyn Send + Future<Output = io::Result<P::Udp>>>>>,
+    future: Option<Pin<Box<dyn Future<Output = io::Result<P::Udp>>>>>,
     avoid_local_ports: Arc<HashSet<u16>>,
     os_port_selection: bool,
 }
@@ -341,7 +341,7 @@ impl<P: RuntimeProvider> Future for NextRandomUdpSocket<P> {
 const ATTEMPT_RANDOM: usize = 10;
 
 #[cfg(feature = "tokio")]
-#[async_trait]
+#[async_trait(?Send)]
 impl UdpSocket for tokio::net::UdpSocket {
     /// sets up up a "client" udp connection that will only receive packets from the associated address
     ///
@@ -371,7 +371,7 @@ impl UdpSocket for tokio::net::UdpSocket {
 }
 
 #[cfg(feature = "tokio")]
-#[async_trait]
+#[async_trait(?Send)]
 impl DnsUdpSocket for tokio::net::UdpSocket {
     type Time = crate::runtime::TokioTime;
 

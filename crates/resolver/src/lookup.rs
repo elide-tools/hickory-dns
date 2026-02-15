@@ -225,14 +225,14 @@ impl Iterator for LookupIntoIter {
 /// Different lookup options for the lookup attempts and validation
 #[derive(Clone)]
 #[doc(hidden)]
-pub enum LookupEither<P: ConnectionProvider + Send> {
+pub enum LookupEither<P: ConnectionProvider> {
     Retry(RetryDnsHandle<NameServerPool<P>>),
     #[cfg(feature = "__dnssec")]
     Secure(DnssecDnsHandle<RetryDnsHandle<NameServerPool<P>>>),
 }
 
 impl<P: ConnectionProvider> DnsHandle for LookupEither<P> {
-    type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, ProtoError>> + Send>>;
+    type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, ProtoError>>>>;
 
     fn is_verifying_dnssec(&self) -> bool {
         match self {
@@ -242,7 +242,7 @@ impl<P: ConnectionProvider> DnsHandle for LookupEither<P> {
         }
     }
 
-    fn send<R: Into<DnsRequest> + Unpin + Send + 'static>(&self, request: R) -> Self::Response {
+    fn send<R: Into<DnsRequest> + Unpin + 'static>(&self, request: R) -> Self::Response {
         match self {
             Self::Retry(c) => c.send(request),
             #[cfg(feature = "__dnssec")]

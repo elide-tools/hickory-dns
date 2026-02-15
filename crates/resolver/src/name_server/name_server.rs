@@ -38,7 +38,7 @@ pub type GenericNameServer<R> = NameServer<GenericConnector<R>>;
 
 impl<P> Debug for NameServer<P>
 where
-    P: ConnectionProvider + Send,
+    P: ConnectionProvider,
 {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), fmt::Error> {
         write!(f, "config: {:?}, options: {:?}", self.config, self.options)
@@ -47,7 +47,7 @@ where
 
 impl<P> NameServer<P>
 where
-    P: ConnectionProvider + Send,
+    P: ConnectionProvider,
 {
     /// Construct a new Nameserver with the configuration and options. The connection provider will create UDP and TCP sockets
     pub fn new(config: NameServerConfig, options: ResolverOpts, connection_provider: P) -> Self {
@@ -120,7 +120,7 @@ where
             .expect("bad state, client should be connected"))
     }
 
-    async fn inner_send<R: Into<DnsRequest> + Unpin + Send + 'static>(
+    async fn inner_send<R: Into<DnsRequest> + Unpin + 'static>(
         mut self,
         request: R,
     ) -> Result<DnsResponse, ProtoError> {
@@ -170,14 +170,14 @@ impl<P> DnsHandle for NameServer<P>
 where
     P: ConnectionProvider + Clone,
 {
-    type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, ProtoError>> + Send>>;
+    type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, ProtoError>>>>;
 
     fn is_verifying_dnssec(&self) -> bool {
         self.options.validate
     }
 
     // TODO: there needs to be some way of customizing the connection based on EDNS options from the server side...
-    fn send<R: Into<DnsRequest> + Unpin + Send + 'static>(&self, request: R) -> Self::Response {
+    fn send<R: Into<DnsRequest> + Unpin + 'static>(&self, request: R) -> Self::Response {
         let this = self.clone();
         // if state is failed, return future::err(), unless retry delay expired..
         Box::pin(once(this.inner_send(request)))

@@ -124,7 +124,7 @@ pub struct LookupIpFuture<C: DnsHandle + 'static> {
     names: Vec<Name>,
     strategy: LookupIpStrategy,
     options: DnsRequestOptions,
-    query: Pin<Box<dyn Future<Output = Result<Lookup, ResolveError>> + Send>>,
+    query: Pin<Box<dyn Future<Output = Result<Lookup, ResolveError>>>>,
     hosts: Arc<Hosts>,
     finally_ip_addr: Option<RData>,
 }
@@ -153,7 +153,7 @@ impl<C: DnsHandle + 'static> LookupIpFuture<C> {
             client_cache,
             // If there are no names remaining, this will be returned immediately,
             // otherwise, it will be retried.
-            query: future::err(empty).boxed(),
+            query: future::err(empty).boxed_local(),
             options,
             hosts,
             finally_ip_addr,
@@ -197,7 +197,7 @@ impl<C: DnsHandle + 'static> Future for LookupIpFuture<C> {
                     hosts: self.hosts.clone(),
                 }
                 .strategic_lookup(name, self.strategy)
-                .boxed();
+                .boxed_local();
                 // Continue looping with the new query. It will be polled
                 // on the next iteration of the loop.
                 continue;
@@ -257,9 +257,9 @@ impl<C: DnsHandle> LookupContext<C> {
     async fn ipv4_and_ipv6(&self, name: Name) -> Result<Lookup, ResolveError> {
         let sel_res = future::select(
             self.hosts_lookup(Query::query(name.clone(), RecordType::A))
-                .boxed(),
+                .boxed_local(),
             self.hosts_lookup(Query::query(name, RecordType::AAAA))
-                .boxed(),
+                .boxed_local(),
         )
         .await;
 
@@ -365,7 +365,7 @@ pub(crate) mod tests {
     }
 
     impl DnsHandle for MockDnsHandle {
-        type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, ProtoError>> + Send + Unpin>>;
+        type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, ProtoError>> + Unpin>>;
 
         fn send<R: Into<DnsRequest>>(&self, _: R) -> Self::Response {
             Box::pin(once(future::ready(

@@ -53,11 +53,11 @@ use crate::proto::{
 
 /// Create `DnsHandle` with the help of `RuntimeProvider`.
 /// This trait is designed for customization.
-pub trait ConnectionProvider: 'static + Clone + Send + Sync + Unpin {
+pub trait ConnectionProvider: 'static + Clone + Unpin {
     /// The handle to the connection for sending DNS requests.
-    type Conn: DnsHandle + Clone + Send + Sync + 'static;
+    type Conn: DnsHandle + Clone + 'static;
     /// Ths future is responsible for spawning any background tasks as necessary.
-    type FutureConn: Future<Output = Result<Self::Conn, ProtoError>> + Send + 'static;
+    type FutureConn: Future<Output = Result<Self::Conn, ProtoError>> + 'static;
     /// Provider that handles the underlying I/O and timing.
     type RuntimeProvider: RuntimeProvider;
 
@@ -80,7 +80,7 @@ pub(crate) enum ConnectionConnect<R: RuntimeProvider> {
     Tcp(
         DnsExchangeConnect<
             DnsMultiplexerConnect<
-                Pin<Box<dyn Future<Output = Result<TcpClientStream<R::Tcp>, ProtoError>> + Send>>,
+                Pin<Box<dyn Future<Output = Result<TcpClientStream<R::Tcp>, ProtoError>> >>,
                 TcpClientStream<<R as RuntimeProvider>::Tcp>,
             >,
             DnsMultiplexer<TcpClientStream<<R as RuntimeProvider>::Tcp>>,
@@ -98,7 +98,7 @@ pub(crate) enum ConnectionConnect<R: RuntimeProvider> {
                                     TlsClientStream<<R as RuntimeProvider>::Tcp>,
                                     ProtoError,
                                 >,
-                            > + Send
+                            >
                             + 'static,
                     >,
                 >,
@@ -173,7 +173,7 @@ pub struct GenericConnection(DnsExchange);
 impl DnsHandle for GenericConnection {
     type Response = ConnectionResponse;
 
-    fn send<R: Into<DnsRequest> + Unpin + Send + 'static>(&self, request: R) -> Self::Response {
+    fn send<R: Into<DnsRequest> + Unpin + 'static>(&self, request: R) -> Self::Response {
         ConnectionResponse(self.0.send(request))
     }
 }

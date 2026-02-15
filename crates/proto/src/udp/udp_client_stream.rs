@@ -198,7 +198,7 @@ impl<P: RuntimeProvider> DnsRequestSender for UdpClientStream<P> {
         let avoid_local_ports = self.avoid_local_ports.clone();
         let os_port_selection = self.os_port_selection;
 
-        P::Timer::timeout::<Pin<Box<dyn Future<Output = Result<DnsResponse, ProtoError>> + Send>>>(
+        P::Timer::timeout::<Pin<Box<dyn Future<Output = Result<DnsResponse, ProtoError>> >>>(
             self.timeout,
             Box::pin(async move {
                 let socket = NextRandomUdpSocket::new(
@@ -276,7 +276,7 @@ impl<P: RuntimeProvider> Future for UdpClientConnect<P> {
     }
 }
 
-async fn send_serial_message_inner<S: DnsUdpSocket + Send>(
+async fn send_serial_message_inner<S: DnsUdpSocket>(
     msg: SerialMessage,
     msg_id: u16,
     verifier: Option<MessageVerifier>,

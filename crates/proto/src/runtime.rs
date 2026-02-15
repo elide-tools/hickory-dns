@@ -4,7 +4,6 @@ use alloc::boxed::Box;
 #[cfg(feature = "__quic")]
 use alloc::sync::Arc;
 use core::future::Future;
-use core::marker::Send;
 use core::pin::Pin;
 use core::time::Duration;
 use std::io;
@@ -136,10 +135,10 @@ mod tokio_runtime {
     impl Spawn for TokioHandle {
         fn spawn_bg<F>(&mut self, future: F)
         where
-            F: Future<Output = Result<(), ProtoError>> + Send + 'static,
+            F: Future<Output = Result<(), ProtoError>> + 'static,
         {
             let mut join_set = self.join_set.lock().unwrap();
-            join_set.spawn(future);
+            join_set.spawn_local(future);
             reap_tasks(&mut join_set);
         }
     }
@@ -170,7 +169,7 @@ mod tokio_runtime {
             server_addr: SocketAddr,
             bind_addr: Option<SocketAddr>,
             wait_for: Option<Duration>,
-        ) -> Pin<Box<dyn Send + Future<Output = io::Result<Self::Tcp>>>> {
+        ) -> Pin<Box<dyn Future<Output = io::Result<Self::Tcp>>>> {
             Box::pin(async move {
                 let socket = match server_addr {
                     SocketAddr::V4(_) => TcpSocket::new_v4(),
@@ -199,7 +198,7 @@ mod tokio_runtime {
             &self,
             local_addr: SocketAddr,
             _server_addr: SocketAddr,
-        ) -> Pin<Box<dyn Send + Future<Output = io::Result<Self::Udp>>>> {
+        ) -> Pin<Box<dyn Future<Output = io::Result<Self::Udp>>>> {
             Box::pin(tokio::net::UdpSocket::bind(local_addr))
         }
 
@@ -237,15 +236,15 @@ mod tokio_runtime {
 pub use tokio_runtime::{TokioHandle, TokioRuntimeProvider};
 
 /// RuntimeProvider defines which async runtime that handles IO and timers.
-pub trait RuntimeProvider: Clone + Send + Sync + Unpin + 'static {
+pub trait RuntimeProvider: Clone + Unpin + 'static {
     /// Handle to the executor;
-    type Handle: Clone + Send + Spawn + Sync + Unpin;
+    type Handle: Clone + Spawn + Unpin;
 
     /// Timer
-    type Timer: Time + Send + Unpin;
+    type Timer: Time + Unpin;
 
     /// UdpSocket
-    type Udp: DnsUdpSocket + Send;
+    type Udp: DnsUdpSocket;
 
     /// TcpStream
     type Tcp: DnsTcpStream;
@@ -259,7 +258,7 @@ pub trait RuntimeProvider: Clone + Send + Sync + Unpin + 'static {
         server_addr: SocketAddr,
         bind_addr: Option<SocketAddr>,
         timeout: Option<Duration>,
-    ) -> Pin<Box<dyn Send + Future<Output = io::Result<Self::Tcp>>>>;
+    ) -> Pin<Box<dyn Future<Output = io::Result<Self::Tcp>>>>;
 
     /// Create a UDP socket bound to `local_addr`. The returned value should **not** be connected to `server_addr`.
     /// *Notice: the future should be ready once returned at best effort. Otherwise UDP DNS may need much more retries.*
@@ -267,7 +266,7 @@ pub trait RuntimeProvider: Clone + Send + Sync + Unpin + 'static {
         &self,
         local_addr: SocketAddr,
         server_addr: SocketAddr,
-    ) -> Pin<Box<dyn Send + Future<Output = io::Result<Self::Udp>>>>;
+    ) -> Pin<Box<dyn Future<Output = io::Result<Self::Udp>>>>;
 
     /// Yields an object that knows how to bind a QUIC socket.
     //
@@ -299,7 +298,7 @@ pub trait Spawn {
     /// Spawn a future in the background
     fn spawn_bg<F>(&mut self, future: F)
     where
-        F: Future<Output = Result<(), ProtoError>> + Send + 'static;
+        F: Future<Output = Result<(), ProtoError>> + 'static;
 }
 
 /// Generic executor.
@@ -327,14 +326,14 @@ impl Executor for Runtime {
 
 /// Generic Time for Delay and Timeout.
 // This trait is created to allow to use different types of time systems. It's used in Fuchsia OS, please be mindful when update it.
-#[async_trait]
+#[async_trait(?Send)]
 pub trait Time {
     /// Return a type that implements `Future` that will wait until the specified duration has
     /// elapsed.
     async fn delay_for(duration: Duration);
 
     /// Return a type that implement `Future` to complete before the specified duration has elapsed.
-    async fn timeout<F: 'static + Future + Send>(
+    async fn timeout<F: 'static + Future>(
         duration: Duration,
         future: F,
     ) -> Result<F::Output, std::io::Error>;
@@ -346,13 +345,13 @@ pub trait Time {
 pub struct TokioTime;
 
 #[cfg(any(test, feature = "tokio"))]
-#[async_trait]
+#[async_trait(?Send)]
 impl Time for TokioTime {
     async fn delay_for(duration: Duration) {
         tokio::time::sleep(duration).await
     }
 
-    async fn timeout<F: 'static + Future + Send>(
+    async fn timeout<F: 'static + Future>(
         duration: Duration,
         future: F,
     ) -> Result<F::Output, std::io::Error> {

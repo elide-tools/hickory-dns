@@ -35,7 +35,7 @@ use crate::xfer::{DnsRequest, DnsResponse};
 #[allow(dead_code)]
 pub struct RetryDnsHandle<H>
 where
-    H: DnsHandle + Unpin + Send,
+    H: DnsHandle + Unpin,
 {
     handle: H,
     attempts: usize,
@@ -43,7 +43,7 @@ where
 
 impl<H> RetryDnsHandle<H>
 where
-    H: DnsHandle + Unpin + Send,
+    H: DnsHandle + Unpin,
 {
     /// Creates a new Client handler for reattempting requests on failures.
     ///
@@ -59,9 +59,9 @@ where
 #[cfg(any(feature = "std", feature = "no-std-rand"))]
 impl<H> DnsHandle for RetryDnsHandle<H>
 where
-    H: DnsHandle + Send + Unpin + 'static,
+    H: DnsHandle + Unpin + 'static,
 {
-    type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, ProtoError>> + Send + Unpin>>;
+    type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, ProtoError>> + Unpin>>;
 
     fn send<R: Into<DnsRequest>>(&self, request: R) -> Self::Response {
         let request = request.into();

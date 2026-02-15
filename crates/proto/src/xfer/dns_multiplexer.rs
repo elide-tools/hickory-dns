@@ -48,7 +48,7 @@ struct ActiveRequest {
     // the completion is the channel for a response to the original request
     completion: mpsc::Sender<Result<DnsResponse, ProtoError>>,
     request_id: u16,
-    timeout: Box<dyn Future<Output = ()> + Send + Unpin>,
+    timeout: Box<dyn Future<Output = ()> + Unpin>,
     verifier: Option<MessageVerifier>,
 }
 
@@ -56,7 +56,7 @@ impl ActiveRequest {
     fn new(
         completion: mpsc::Sender<Result<DnsResponse, ProtoError>>,
         request_id: u16,
-        timeout: Box<dyn Future<Output = ()> + Send + Unpin>,
+        timeout: Box<dyn Future<Output = ()> + Unpin>,
         verifier: Option<MessageVerifier>,
     ) -> Self {
         Self {
@@ -126,7 +126,7 @@ where
         signer: Option<Arc<dyn MessageFinalizer>>,
     ) -> DnsMultiplexerConnect<F, S>
     where
-        F: Future<Output = Result<S, ProtoError>> + Send + Unpin + 'static,
+        F: Future<Output = Result<S, ProtoError>> + Unpin + 'static,
     {
         Self::with_timeout(stream, stream_handle, Duration::from_secs(5), signer)
     }
@@ -148,7 +148,7 @@ where
         signer: Option<Arc<dyn MessageFinalizer>>,
     ) -> DnsMultiplexerConnect<F, S>
     where
-        F: Future<Output = Result<S, ProtoError>> + Send + Unpin + 'static,
+        F: Future<Output = Result<S, ProtoError>> + Unpin + 'static,
     {
         DnsMultiplexerConnect {
             stream,
@@ -218,7 +218,7 @@ where
 #[must_use = "futures do nothing unless polled"]
 pub struct DnsMultiplexerConnect<F, S>
 where
-    F: Future<Output = Result<S, ProtoError>> + Send + Unpin + 'static,
+    F: Future<Output = Result<S, ProtoError>> + Unpin + 'static,
     S: Stream<Item = Result<SerialMessage, ProtoError>> + Unpin,
 {
     stream: F,
@@ -229,7 +229,7 @@ where
 
 impl<F, S> Future for DnsMultiplexerConnect<F, S>
 where
-    F: Future<Output = Result<S, ProtoError>> + Send + Unpin + 'static,
+    F: Future<Output = Result<S, ProtoError>> + Unpin + 'static,
     S: DnsClientStream + Unpin + 'static,
 {
     type Output = Result<DnsMultiplexer<S>, ProtoError>;
@@ -458,7 +458,7 @@ mod test {
         fn new(
             mut messages: Vec<Message>,
             addr: SocketAddr,
-        ) -> Pin<Box<dyn Future<Output = Result<Self, ProtoError>> + Send>> {
+        ) -> Pin<Box<dyn Future<Output = Result<Self, ProtoError>>>> {
             messages.reverse(); // so we can pop() and get messages in order
             Box::pin(future::ok(Self {
                 messages,

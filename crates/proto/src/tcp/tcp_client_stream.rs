@@ -46,7 +46,7 @@ impl<S: DnsTcpStream> TcpClientStream<S> {
         timeout: Option<Duration>,
         provider: P,
     ) -> (
-        Pin<Box<dyn Future<Output = Result<Self, ProtoError>> + Send + 'static>>,
+        Pin<Box<dyn Future<Output = Result<Self, ProtoError>> + 'static>>,
         BufDnsStreamHandle,
     ) {
         let (sender, outbound_messages) = BufDnsStreamHandle::new(peer_addr);

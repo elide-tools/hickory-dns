@@ -71,7 +71,7 @@ fn ignore_send<M, T>(result: Result<M, mpsc::TrySendError<T>>) {
 /// A non-multiplexed stream of Serialized DNS messages
 #[cfg(feature = "std")]
 pub trait DnsClientStream:
-    Stream<Item = Result<SerialMessage, ProtoError>> + Display + Send
+    Stream<Item = Result<SerialMessage, ProtoError>> + Display
 {
     /// Time implementation for this impl
     type Time: Time;
@@ -144,7 +144,7 @@ impl DnsStreamHandle for BufDnsStreamHandle {
 ///   NotReady, if it is not ready to send a message, and `Err` or `None` in the case that the stream is
 ///   done, and should be shutdown.
 #[cfg(feature = "std")]
-pub trait DnsRequestSender: Stream<Item = Result<(), ProtoError>> + Send + Unpin + 'static {
+pub trait DnsRequestSender: Stream<Item = Result<(), ProtoError>> + Unpin + 'static {
     /// Send a message, and return a stream of response
     ///
     /// # Return
