@@ -124,13 +124,9 @@ required-features = ["tokio"]
 name = "flush_cache"
 required-features = ["tokio", "system-config"]
 
-[[example]]
-name = "global_resolver"
-required-features = ["tokio", "system-config"]
-
-[[example]]
-name = "multithreaded_runtime"
-required-features = ["tokio", "system-config"]
+# global_resolver and multithreaded_runtime examples were removed in the compio
+# fork: they rely on sharing a `Resolver` across OS threads, which requires the
+# `Send`/`Sync` bounds this fork intentionally drops.
 
 [lints]
 workspace = true

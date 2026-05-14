@@ -21,28 +21,40 @@ use hickory_integration::example_zone::create_secure_example;
 use hickory_integration::{GOOGLE_V4, TestClientStream};
 use test_support::subscribe;
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_secure_query_example_nonet() {
-    subscribe();
-    with_nonet(test_secure_query_example).await;
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            with_nonet(test_secure_query_example).await;
+        })
+        .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[ignore = "flaky test against internet server"]
 async fn test_secure_query_example_udp() {
-    subscribe();
-    with_udp(test_secure_query_example).await;
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            with_udp(test_secure_query_example).await;
+        })
+        .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_secure_query_example_tcp() {
-    subscribe();
-    with_tcp(test_secure_query_example).await;
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            with_tcp(test_secure_query_example).await;
+        })
+        .await
 }
 
 async fn test_secure_query_example<H>(mut client: DnssecDnsHandle<H>)
 where
-    H: ClientHandle + Sync + 'static,
+    H: ClientHandle + 'static,
 {
     let name = Name::from_str("www.example.com.").unwrap();
     let response = client
@@ -63,29 +75,41 @@ where
     assert!(!response.answers.is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_nsec_query_example_nonet() {
-    subscribe();
-    with_nonet(test_nsec_query_example).await;
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            with_nonet(test_nsec_query_example).await;
+        })
+        .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[ignore = "flaky test against internet server"]
 async fn test_nsec_query_example_udp() {
-    subscribe();
-    with_udp(test_nsec_query_example).await;
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            with_udp(test_nsec_query_example).await;
+        })
+        .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[ignore = "flaky test against internet server"]
 async fn test_nsec_query_example_tcp() {
-    subscribe();
-    with_tcp(test_nsec_query_example).await;
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            with_tcp(test_nsec_query_example).await;
+        })
+        .await
 }
 
 async fn test_nsec_query_example<H>(mut client: DnssecDnsHandle<H>)
 where
-    H: ClientHandle + Sync + 'static,
+    H: ClientHandle + 'static,
 {
     let name = Name::from_str("none.example.com.").unwrap();
 
@@ -96,29 +120,41 @@ where
     assert_eq!(response.metadata.response_code, ResponseCode::NXDomain);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_nsec_query_type_nonet() {
-    subscribe();
-    with_nonet(test_nsec_query_type).await;
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            with_nonet(test_nsec_query_type).await;
+        })
+        .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[ignore = "flaky test against internet server"]
 async fn test_nsec_query_type_udp() {
-    subscribe();
-    with_udp(test_nsec_query_type).await;
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            with_udp(test_nsec_query_type).await;
+        })
+        .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[ignore = "flaky test against internet server"]
 async fn test_nsec_query_type_tcp() {
-    subscribe();
-    with_tcp(test_nsec_query_type).await;
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            with_tcp(test_nsec_query_type).await;
+        })
+        .await
 }
 
 async fn test_nsec_query_type<H>(mut client: DnssecDnsHandle<H>)
 where
-    H: ClientHandle + Sync + 'static,
+    H: ClientHandle + 'static,
 {
     let name = Name::from_str("www.example.com.").unwrap();
 
@@ -238,7 +274,7 @@ where
     let (future, sender) = TestClientStream::new(Arc::new(StdMutex::new(catalog)));
     let stream = future.await.expect("failed to connect");
     let (client, bg) = Client::new(stream, sender);
-    tokio::spawn(bg);
+    tokio::task::spawn_local(bg);
     let client = MemoizeClientHandle::new(client);
     let secure_client = DnssecDnsHandle::with_trust_anchor(client, trust_anchor);
 
@@ -272,7 +308,7 @@ where
 
     let stream = UdpClientStream::builder(GOOGLE_V4, TokioRuntimeProvider::new()).build();
     let (client, bg) = Client::from_sender(stream);
-    tokio::spawn(bg);
+    tokio::task::spawn_local(bg);
 
     let client = MemoizeClientHandle::new(client);
     let secure_client = DnssecDnsHandle::new(client);
@@ -307,7 +343,7 @@ where
 
     let (future, sender) = TcpClientStream::new(GOOGLE_V4, None, None, TokioRuntimeProvider::new());
     let (client, bg) = Client::new(future.await.expect("client failed to connect"), sender);
-    tokio::spawn(bg);
+    tokio::task::spawn_local(bg);
 
     let client = MemoizeClientHandle::new(client);
     let secure_client = DnssecDnsHandle::new(client);

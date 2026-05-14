@@ -27,8 +27,9 @@ use dns_test::{
     zone_file::ZoneFile,
 };
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_zone_transfer() {
+        tokio::task::LocalSet::new().run_until(async move {
     subscribe();
 
     let mut ns = NameServer::new(
@@ -134,7 +135,8 @@ async fn test_zone_transfer() {
     assert_serial(&result.answers[2], 20210102);
     assert_eq!(result.answers[3].record_type(), RecordType::A);
     assert_serial(&result.answers[4], 20210102);
-}
+        }).await
+    }
 
 fn assert_serial(r: &Record, expected: u32) {
     let RData::SOA(soa) = &r.data else {

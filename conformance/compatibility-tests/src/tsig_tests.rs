@@ -34,8 +34,9 @@ use dns_test::{
     zone_file::ZoneFile,
 };
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_create() {
+        tokio::task::LocalSet::new().run_until(async move {
     subscribe();
 
     let (tsig_key, signer) = tsig_key_and_signer();
@@ -101,10 +102,12 @@ async fn test_create() {
 
     let result = client.create(record, origin).await.expect("create failed");
     assert_eq!(result.metadata.response_code, ResponseCode::YXRRSet);
-}
+        }).await
+    }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_tsig_zone_transfer() {
+        tokio::task::LocalSet::new().run_until(async move {
     subscribe();
 
     let (tsig_key, signer) = tsig_key_and_signer();
@@ -163,7 +166,8 @@ async fn test_tsig_zone_transfer() {
         result.iter().map(|r| r.answers.len()).sum::<usize>(),
         bogus_record_count + 3
     );
-}
+        }).await
+    }
 
 fn tsig_key_and_signer() -> (TsigKey, TSigner) {
     let tsig_key = TsigKey {

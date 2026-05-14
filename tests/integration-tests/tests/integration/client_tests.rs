@@ -59,7 +59,7 @@ impl TestClientConnection {
 async fn udp_client(addr: SocketAddr) -> Client<TokioRuntimeProvider> {
     let conn = UdpClientStream::builder(addr, TokioRuntimeProvider::default()).build();
     let (client, driver) = Client::from_sender(conn);
-    tokio::spawn(driver);
+    tokio::task::spawn_local(driver);
     client
 }
 
@@ -68,7 +68,7 @@ async fn udp_dnssec_client(addr: SocketAddr) -> DnssecClient {
     let conn = UdpClientStream::builder(addr, TokioRuntimeProvider::default()).build();
     let (client, driver) = Client::from_sender(conn);
     let client = DnssecClient::from_client(client, Arc::new(TrustAnchors::default()));
-    tokio::spawn(driver);
+    tokio::task::spawn_local(driver);
     client
 }
 
@@ -77,7 +77,7 @@ async fn tcp_client(addr: SocketAddr) -> Client<TokioRuntimeProvider> {
     let stream = future.await.expect("failed to connect");
     let multiplexer = DnsMultiplexer::new(stream, sender);
     let (client, driver) = Client::from_sender(multiplexer);
-    tokio::spawn(driver);
+    tokio::task::spawn_local(driver);
     client
 }
 
@@ -88,31 +88,43 @@ async fn tcp_dnssec_client(addr: SocketAddr) -> DnssecClient {
     let multiplexer = DnsMultiplexer::new(stream, sender);
     let (client, driver) = Client::from_sender(multiplexer);
     let client = DnssecClient::from_client(client, Arc::new(TrustAnchors::default()));
-    tokio::spawn(driver);
+    tokio::task::spawn_local(driver);
     client
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[ignore]
 async fn test_query_udp() {
-    subscribe();
-    let client = udp_client(GOOGLE_V4).await;
-    test_query(client).await;
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            let client = udp_client(GOOGLE_V4).await;
+            test_query(client).await;
+        })
+        .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_query_udp_edns() {
-    subscribe();
-    let client = udp_client(GOOGLE_V4).await;
-    test_query_edns(client).await;
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            let client = udp_client(GOOGLE_V4).await;
+            test_query_edns(client).await;
+        })
+        .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[ignore]
 async fn test_query_tcp() {
-    subscribe();
-    let client = tcp_client(GOOGLE_V4).await;
-    test_query(client).await;
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            let client = tcp_client(GOOGLE_V4).await;
+            test_query(client).await;
+        })
+        .await
 }
 
 async fn test_query(mut client: Client<TokioRuntimeProvider>) {
@@ -197,23 +209,31 @@ async fn test_query_edns(client: Client<TokioRuntimeProvider>) {
     // ignore scope_prefix
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[ignore = "flaky test against internet server"]
 #[allow(deprecated)]
 #[cfg(feature = "__dnssec")]
 async fn test_secure_query_example_udp() {
-    subscribe();
-    let client = udp_dnssec_client(GOOGLE_V4).await;
-    test_secure_query_example(client).await;
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            let client = udp_dnssec_client(GOOGLE_V4).await;
+            test_secure_query_example(client).await;
+        })
+        .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[allow(deprecated)]
 #[cfg(feature = "__dnssec")]
 async fn test_secure_query_example_tcp() {
-    subscribe();
-    let client = tcp_dnssec_client(GOOGLE_V4).await;
-    test_secure_query_example(client).await;
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            let client = tcp_dnssec_client(GOOGLE_V4).await;
+            test_secure_query_example(client).await;
+        })
+        .await
 }
 
 #[cfg(feature = "__dnssec")]
@@ -253,32 +273,41 @@ async fn test_timeout_query(mut client: Client<TokioRuntimeProvider>) {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_timeout_query_udp() {
-    subscribe();
-    let client = udp_client(TEST3_V4).await;
-    test_timeout_query(client).await;
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            let client = udp_client(TEST3_V4).await;
+            test_timeout_query(client).await;
+        })
+        .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_timeout_query_tcp() {
-    subscribe();
-    let (future, sender) = TcpClientStream::new(
-        TEST3_V4,
-        None,
-        Some(std::time::Duration::from_millis(1)),
-        TokioRuntimeProvider::default(),
-    );
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            let (future, sender) = TcpClientStream::new(
+                TEST3_V4,
+                None,
+                Some(std::time::Duration::from_millis(1)),
+                TokioRuntimeProvider::default(),
+            );
 
-    match future.await {
-        Err(NetError::Timeout) => {}
-        Ok(stream) => {
-            let _ =
-                Client::<TokioRuntimeProvider>::from_sender(DnsMultiplexer::new(stream, sender));
-            panic!("expected timeout")
-        }
-        _ => panic!("expected timeout"),
-    }
+            match future.await {
+                Err(NetError::Timeout) => {}
+                Ok(stream) => {
+                    let _ = Client::<TokioRuntimeProvider>::from_sender(DnsMultiplexer::new(
+                        stream, sender,
+                    ));
+                    panic!("expected timeout")
+                }
+                _ => panic!("expected timeout"),
+            }
+        })
+        .await
 }
 
 // // TODO: this test is flaky
@@ -323,24 +352,32 @@ async fn test_timeout_query_tcp() {
 //     ).unwrap();
 // }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[ignore = "flaky test against internet server"]
 #[allow(deprecated)]
 #[cfg(feature = "__dnssec")]
 async fn test_nsec_query_example_udp() {
-    subscribe();
-    let client = udp_dnssec_client(GOOGLE_V4).await;
-    test_nsec_query_example(client).await;
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            let client = udp_dnssec_client(GOOGLE_V4).await;
+            test_nsec_query_example(client).await;
+        })
+        .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[ignore = "flaky test against internet server"]
 #[allow(deprecated)]
 #[cfg(feature = "__dnssec")]
 async fn test_nsec_query_example_tcp() {
-    subscribe();
-    let client = tcp_dnssec_client(GOOGLE_V4).await;
-    test_nsec_query_example(client).await;
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            let client = tcp_dnssec_client(GOOGLE_V4).await;
+            test_nsec_query_example(client).await;
+        })
+        .await
 }
 
 #[cfg(feature = "__dnssec")]
@@ -355,40 +392,48 @@ async fn test_nsec_query_example(mut client: DnssecClient) {
     assert_eq!(response.metadata.response_code, ResponseCode::NXDomain);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[ignore = "flaky test against internet server"]
 #[cfg(feature = "__dnssec")]
 async fn test_nsec_query_type() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let mut client = tcp_dnssec_client(GOOGLE_V4).await;
+            let mut client = tcp_dnssec_client(GOOGLE_V4).await;
 
-    let name = Name::from_str("www.example.com").unwrap();
-    let response = client
-        .query(name, DNSClass::IN, RecordType::NS)
+            let name = Name::from_str("www.example.com").unwrap();
+            let response = client
+                .query(name, DNSClass::IN, RecordType::NS)
+                .await
+                .expect("Query failed");
+
+            // TODO: it would be nice to verify that the NSEC records were validated...
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+            assert!(response.answers.is_empty());
+        })
         .await
-        .expect("Query failed");
-
-    // TODO: it would be nice to verify that the NSEC records were validated...
-    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
-    assert!(response.answers.is_empty());
 }
 
 // NSEC3 tests
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[cfg(feature = "__dnssec")]
 async fn test_nsec3_nxdomain() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let name = Name::from_labels(vec!["a", "b", "c", "iana", "org"]).unwrap();
+            let name = Name::from_labels(vec!["a", "b", "c", "iana", "org"]).unwrap();
 
-    let mut client = tcp_dnssec_client(GOOGLE_V4).await;
-    let response = client
-        .query(name, DNSClass::IN, RecordType::NS)
+            let mut client = tcp_dnssec_client(GOOGLE_V4).await;
+            let response = client
+                .query(name, DNSClass::IN, RecordType::NS)
+                .await
+                .expect("Query failed");
+
+            assert_eq!(response.metadata.response_code, ResponseCode::NXDomain);
+        })
         .await
-        .expect("Query failed");
-
-    assert_eq!(response.metadata.response_code, ResponseCode::NXDomain);
 }
 
 #[allow(deprecated)]
@@ -420,381 +465,405 @@ async fn create_tsig_ready_client(mut catalog: Catalog) -> (Client<TokioRuntimeP
         .to_multiplexer(signer)
         .await;
     let (client, driver) = Client::from_sender(multiplexer);
-    tokio::spawn(driver);
+    tokio::task::spawn_local(driver);
 
     (client, origin.into())
 }
 
 #[cfg(all(feature = "__dnssec", feature = "sqlite"))]
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_create() {
-    subscribe();
-    let catalog = Catalog::new();
-    let (mut client, origin) = create_tsig_ready_client(catalog).await;
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            let catalog = Catalog::new();
+            let (mut client, origin) = create_tsig_ready_client(catalog).await;
 
-    // create a record
-    let mut record = Record::from_rdata(
-        Name::from_str("new.example.com.").unwrap(),
-        Duration::minutes(5).whole_seconds() as u32,
-        RData::A(A::new(100, 10, 100, 10)),
-    );
+            // create a record
+            let mut record = Record::from_rdata(
+                Name::from_str("new.example.com.").unwrap(),
+                Duration::minutes(5).whole_seconds() as u32,
+                RData::A(A::new(100, 10, 100, 10)),
+            );
 
-    let result = client
-        .create(record.clone(), origin.clone())
+            let result = client
+                .create(record.clone(), origin.clone())
+                .await
+                .expect("create failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NoError);
+            let result = client
+                .query(record.name.clone(), record.dns_class, record.record_type())
+                .await
+                .expect("query failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NoError);
+            assert_eq!(result.answers.len(), 1);
+            assert_eq!(result.answers[0], record);
+
+            // trying to create again should error
+            // TODO: it would be cool to make this
+            let result = client
+                .create(record.clone(), origin.clone())
+                .await
+                .expect("create failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::YXRRSet);
+
+            // will fail if already set and not the same value.
+            record.data = RData::A(A::new(101, 11, 101, 11));
+            let result = client.create(record, origin).await.expect("create failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::YXRRSet);
+        })
         .await
-        .expect("create failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NoError);
-    let result = client
-        .query(record.name.clone(), record.dns_class, record.record_type())
-        .await
-        .expect("query failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NoError);
-    assert_eq!(result.answers.len(), 1);
-    assert_eq!(result.answers[0], record);
-
-    // trying to create again should error
-    // TODO: it would be cool to make this
-    let result = client
-        .create(record.clone(), origin.clone())
-        .await
-        .expect("create failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::YXRRSet);
-
-    // will fail if already set and not the same value.
-    record.data = RData::A(A::new(101, 11, 101, 11));
-    let result = client.create(record, origin).await.expect("create failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::YXRRSet);
 }
 
 #[cfg(all(feature = "__dnssec", feature = "sqlite"))]
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_append() {
-    subscribe();
-    let catalog = Catalog::new();
-    let (mut client, origin) = create_tsig_ready_client(catalog).await;
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            let catalog = Catalog::new();
+            let (mut client, origin) = create_tsig_ready_client(catalog).await;
 
-    // append a record
-    let mut record = Record::from_rdata(
-        Name::from_str("new.example.com.").unwrap(),
-        Duration::minutes(5).whole_seconds() as u32,
-        RData::A(A::new(100, 10, 100, 10)),
-    );
+            // append a record
+            let mut record = Record::from_rdata(
+                Name::from_str("new.example.com.").unwrap(),
+                Duration::minutes(5).whole_seconds() as u32,
+                RData::A(A::new(100, 10, 100, 10)),
+            );
 
-    // first check the must_exist option
-    let result = client
-        .append(record.clone(), origin.clone(), true)
+            // first check the must_exist option
+            let result = client
+                .append(record.clone(), origin.clone(), true)
+                .await
+                .expect("append failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NXRRSet);
+
+            // next append to a non-existent RRset
+            let result = client
+                .append(record.clone(), origin.clone(), false)
+                .await
+                .expect("append failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NoError);
+
+            // verify record contents
+            let result = client
+                .query(record.name.clone(), record.dns_class, record.record_type())
+                .await
+                .expect("query failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NoError);
+            assert_eq!(result.answers.len(), 1);
+            assert_eq!(result.answers[0], record);
+
+            // will fail if already set and not the same value.
+            record.data = RData::A(A::new(101, 11, 101, 11));
+
+            let result = client
+                .append(record.clone(), origin.clone(), true)
+                .await
+                .expect("create failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NoError);
+
+            let result = client
+                .query(record.name.clone(), record.dns_class, record.record_type())
+                .await
+                .expect("query failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NoError);
+            assert_eq!(result.answers.len(), 2);
+
+            assert!(
+                result
+                    .answers
+                    .iter()
+                    .any(|rr| if let RData::A(ip) = rr.data {
+                        ip == A::new(100, 10, 100, 10)
+                    } else {
+                        false
+                    })
+            );
+            assert!(
+                result
+                    .answers
+                    .iter()
+                    .any(|rr| if let RData::A(ip) = rr.data {
+                        ip == A::new(101, 11, 101, 11)
+                    } else {
+                        false
+                    })
+            );
+
+            // show that appending the same thing again is ok, but doesn't add any records
+            let result = client
+                .append(record.clone(), origin, true)
+                .await
+                .expect("create failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NoError);
+
+            let result = client
+                .query(record.name.clone(), record.dns_class, record.record_type())
+                .await
+                .expect("query failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NoError);
+            assert_eq!(result.answers.len(), 2);
+        })
         .await
-        .expect("append failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NXRRSet);
-
-    // next append to a non-existent RRset
-    let result = client
-        .append(record.clone(), origin.clone(), false)
-        .await
-        .expect("append failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NoError);
-
-    // verify record contents
-    let result = client
-        .query(record.name.clone(), record.dns_class, record.record_type())
-        .await
-        .expect("query failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NoError);
-    assert_eq!(result.answers.len(), 1);
-    assert_eq!(result.answers[0], record);
-
-    // will fail if already set and not the same value.
-    record.data = RData::A(A::new(101, 11, 101, 11));
-
-    let result = client
-        .append(record.clone(), origin.clone(), true)
-        .await
-        .expect("create failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NoError);
-
-    let result = client
-        .query(record.name.clone(), record.dns_class, record.record_type())
-        .await
-        .expect("query failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NoError);
-    assert_eq!(result.answers.len(), 2);
-
-    assert!(
-        result
-            .answers
-            .iter()
-            .any(|rr| if let RData::A(ip) = rr.data {
-                ip == A::new(100, 10, 100, 10)
-            } else {
-                false
-            })
-    );
-    assert!(
-        result
-            .answers
-            .iter()
-            .any(|rr| if let RData::A(ip) = rr.data {
-                ip == A::new(101, 11, 101, 11)
-            } else {
-                false
-            })
-    );
-
-    // show that appending the same thing again is ok, but doesn't add any records
-    let result = client
-        .append(record.clone(), origin, true)
-        .await
-        .expect("create failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NoError);
-
-    let result = client
-        .query(record.name.clone(), record.dns_class, record.record_type())
-        .await
-        .expect("query failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NoError);
-    assert_eq!(result.answers.len(), 2);
 }
 
 #[cfg(all(feature = "__dnssec", feature = "sqlite"))]
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_compare_and_swap() {
-    subscribe();
-    let catalog = Catalog::new();
-    let (mut client, origin) = create_tsig_ready_client(catalog).await;
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            let catalog = Catalog::new();
+            let (mut client, origin) = create_tsig_ready_client(catalog).await;
 
-    // create a record
-    let record = Record::from_rdata(
-        Name::from_str("new.example.com.").unwrap(),
-        Duration::minutes(5).whole_seconds() as u32,
-        RData::A(A::new(100, 10, 100, 10)),
-    );
+            // create a record
+            let record = Record::from_rdata(
+                Name::from_str("new.example.com.").unwrap(),
+                Duration::minutes(5).whole_seconds() as u32,
+                RData::A(A::new(100, 10, 100, 10)),
+            );
 
-    let result = client
-        .create(record.clone(), origin.clone())
+            let result = client
+                .create(record.clone(), origin.clone())
+                .await
+                .expect("create failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NoError);
+
+            let current = record;
+            let mut new = current.clone();
+            new.data = RData::A(A::new(101, 11, 101, 11));
+
+            let result = client
+                .compare_and_swap(current.clone(), new.clone(), origin.clone())
+                .await
+                .expect("compare_and_swap failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NoError);
+
+            let result = client
+                .query(new.name.clone(), new.dns_class, new.record_type())
+                .await
+                .expect("query failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NoError);
+            assert_eq!(result.answers.len(), 1);
+            assert!(
+                result
+                    .answers
+                    .iter()
+                    .any(|rr| if let RData::A(ip) = rr.data {
+                        ip == A::new(101, 11, 101, 11)
+                    } else {
+                        false
+                    })
+            );
+
+            // check the it fails if tried again.
+            new.data = RData::A(A::new(102, 12, 102, 12));
+
+            let result = client
+                .compare_and_swap(current, new.clone(), origin)
+                .await
+                .expect("compare_and_swap failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NXRRSet);
+
+            let result = client
+                .query(new.name.clone(), new.dns_class, new.record_type())
+                .await
+                .expect("query failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NoError);
+            assert_eq!(result.answers.len(), 1);
+            assert!(
+                result
+                    .answers
+                    .iter()
+                    .any(|rr| if let RData::A(ip) = rr.data {
+                        ip == A::new(101, 11, 101, 11)
+                    } else {
+                        false
+                    })
+            );
+        })
         .await
-        .expect("create failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NoError);
-
-    let current = record;
-    let mut new = current.clone();
-    new.data = RData::A(A::new(101, 11, 101, 11));
-
-    let result = client
-        .compare_and_swap(current.clone(), new.clone(), origin.clone())
-        .await
-        .expect("compare_and_swap failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NoError);
-
-    let result = client
-        .query(new.name.clone(), new.dns_class, new.record_type())
-        .await
-        .expect("query failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NoError);
-    assert_eq!(result.answers.len(), 1);
-    assert!(
-        result
-            .answers
-            .iter()
-            .any(|rr| if let RData::A(ip) = rr.data {
-                ip == A::new(101, 11, 101, 11)
-            } else {
-                false
-            })
-    );
-
-    // check the it fails if tried again.
-    new.data = RData::A(A::new(102, 12, 102, 12));
-
-    let result = client
-        .compare_and_swap(current, new.clone(), origin)
-        .await
-        .expect("compare_and_swap failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NXRRSet);
-
-    let result = client
-        .query(new.name.clone(), new.dns_class, new.record_type())
-        .await
-        .expect("query failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NoError);
-    assert_eq!(result.answers.len(), 1);
-    assert!(
-        result
-            .answers
-            .iter()
-            .any(|rr| if let RData::A(ip) = rr.data {
-                ip == A::new(101, 11, 101, 11)
-            } else {
-                false
-            })
-    );
 }
 
 #[cfg(all(feature = "__dnssec", feature = "sqlite"))]
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_delete_by_rdata() {
-    subscribe();
-    let catalog = Catalog::new();
-    let (mut client, origin) = create_tsig_ready_client(catalog).await;
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            let catalog = Catalog::new();
+            let (mut client, origin) = create_tsig_ready_client(catalog).await;
 
-    // append a record
-    let mut record = Record::from_rdata(
-        Name::from_str("new.example.com.").unwrap(),
-        Duration::minutes(5).whole_seconds() as u32,
-        RData::A(A::new(100, 10, 100, 10)),
-    );
+            // append a record
+            let mut record = Record::from_rdata(
+                Name::from_str("new.example.com.").unwrap(),
+                Duration::minutes(5).whole_seconds() as u32,
+                RData::A(A::new(100, 10, 100, 10)),
+            );
 
-    // first check the must_exist option
-    let result = client
-        .delete_by_rdata(record.clone(), origin.clone())
+            // first check the must_exist option
+            let result = client
+                .delete_by_rdata(record.clone(), origin.clone())
+                .await
+                .expect("delete failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NoError);
+
+            // next create to a non-existent RRset
+            let result = client
+                .create(record.clone(), origin.clone())
+                .await
+                .expect("create failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NoError);
+
+            record.data = RData::A(A::new(101, 11, 101, 11));
+            let result = client
+                .append(record.clone(), origin.clone(), true)
+                .await
+                .expect("create failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NoError);
+
+            // verify record contents
+            let result = client
+                .delete_by_rdata(record.clone(), origin)
+                .await
+                .expect("delete failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NoError);
+
+            let result = client
+                .query(record.name.clone(), record.dns_class, record.record_type())
+                .await
+                .expect("query failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NoError);
+            assert_eq!(result.answers.len(), 1);
+            assert!(
+                result
+                    .answers
+                    .iter()
+                    .any(|rr| if let RData::A(ip) = rr.data {
+                        ip == A::new(100, 10, 100, 10)
+                    } else {
+                        false
+                    })
+            );
+        })
         .await
-        .expect("delete failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NoError);
-
-    // next create to a non-existent RRset
-    let result = client
-        .create(record.clone(), origin.clone())
-        .await
-        .expect("create failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NoError);
-
-    record.data = RData::A(A::new(101, 11, 101, 11));
-    let result = client
-        .append(record.clone(), origin.clone(), true)
-        .await
-        .expect("create failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NoError);
-
-    // verify record contents
-    let result = client
-        .delete_by_rdata(record.clone(), origin)
-        .await
-        .expect("delete failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NoError);
-
-    let result = client
-        .query(record.name.clone(), record.dns_class, record.record_type())
-        .await
-        .expect("query failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NoError);
-    assert_eq!(result.answers.len(), 1);
-    assert!(
-        result
-            .answers
-            .iter()
-            .any(|rr| if let RData::A(ip) = rr.data {
-                ip == A::new(100, 10, 100, 10)
-            } else {
-                false
-            })
-    );
 }
 
 #[cfg(all(feature = "__dnssec", feature = "sqlite"))]
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_delete_rrset() {
-    subscribe();
-    let catalog = Catalog::new();
-    let (mut client, origin) = create_tsig_ready_client(catalog).await;
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            let catalog = Catalog::new();
+            let (mut client, origin) = create_tsig_ready_client(catalog).await;
 
-    // append a record
-    let mut record = Record::from_rdata(
-        Name::from_str("new.example.com").unwrap(),
-        Duration::minutes(5).whole_seconds() as u32,
-        RData::A(A::new(100, 10, 100, 10)),
-    );
+            // append a record
+            let mut record = Record::from_rdata(
+                Name::from_str("new.example.com").unwrap(),
+                Duration::minutes(5).whole_seconds() as u32,
+                RData::A(A::new(100, 10, 100, 10)),
+            );
 
-    // first check the must_exist option
-    let result = client
-        .delete_rrset(record.clone(), origin.clone())
+            // first check the must_exist option
+            let result = client
+                .delete_rrset(record.clone(), origin.clone())
+                .await
+                .expect("delete failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NoError);
+
+            // next create to a non-existent RRset
+            let result = client
+                .create(record.clone(), origin.clone())
+                .await
+                .expect("create failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NoError);
+
+            record.data = RData::A(A::new(101, 11, 101, 11));
+            let result = client
+                .append(record.clone(), origin.clone(), true)
+                .await
+                .expect("create failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NoError);
+
+            // verify record contents
+            let result = client
+                .delete_rrset(record.clone(), origin)
+                .await
+                .expect("delete failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NoError);
+
+            let result = client
+                .query(record.name.clone(), record.dns_class, record.record_type())
+                .await
+                .expect("query failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NXDomain);
+            assert_eq!(result.answers.len(), 0);
+        })
         .await
-        .expect("delete failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NoError);
-
-    // next create to a non-existent RRset
-    let result = client
-        .create(record.clone(), origin.clone())
-        .await
-        .expect("create failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NoError);
-
-    record.data = RData::A(A::new(101, 11, 101, 11));
-    let result = client
-        .append(record.clone(), origin.clone(), true)
-        .await
-        .expect("create failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NoError);
-
-    // verify record contents
-    let result = client
-        .delete_rrset(record.clone(), origin)
-        .await
-        .expect("delete failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NoError);
-
-    let result = client
-        .query(record.name.clone(), record.dns_class, record.record_type())
-        .await
-        .expect("query failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NXDomain);
-    assert_eq!(result.answers.len(), 0);
 }
 
 #[cfg(all(feature = "__dnssec", feature = "sqlite"))]
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_delete_all() {
-    use hickory_proto::rr::rdata::AAAA;
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            use hickory_proto::rr::rdata::AAAA;
 
-    subscribe();
+            subscribe();
 
-    let catalog = Catalog::new();
-    let (mut client, origin) = create_tsig_ready_client(catalog).await;
+            let catalog = Catalog::new();
+            let (mut client, origin) = create_tsig_ready_client(catalog).await;
 
-    // append a record
-    let mut record = Record::from_rdata(
-        Name::from_str("new.example.com").unwrap(),
-        Duration::minutes(5).whole_seconds() as u32,
-        RData::A(A::new(100, 10, 100, 10)),
-    );
+            // append a record
+            let mut record = Record::from_rdata(
+                Name::from_str("new.example.com").unwrap(),
+                Duration::minutes(5).whole_seconds() as u32,
+                RData::A(A::new(100, 10, 100, 10)),
+            );
 
-    // first check the must_exist option
-    let result = client
-        .delete_all(record.name.clone(), origin.clone(), DNSClass::IN)
+            // first check the must_exist option
+            let result = client
+                .delete_all(record.name.clone(), origin.clone(), DNSClass::IN)
+                .await
+                .expect("delete failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NoError);
+
+            // next create to a non-existent RRset
+            let result = client
+                .create(record.clone(), origin.clone())
+                .await
+                .expect("create failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NoError);
+
+            record.data = RData::AAAA(AAAA::new(1, 2, 3, 4, 5, 6, 7, 8));
+            let result = client
+                .create(record.clone(), origin.clone())
+                .await
+                .expect("create failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NoError);
+
+            // verify record contents
+            let result = client
+                .delete_all(record.name.clone(), origin, DNSClass::IN)
+                .await
+                .expect("delete failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NoError);
+
+            let result = client
+                .query(record.name.clone(), record.dns_class, RecordType::A)
+                .await
+                .expect("query failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NXDomain);
+            assert_eq!(result.answers.len(), 0);
+
+            let result = client
+                .query(record.name.clone(), record.dns_class, RecordType::AAAA)
+                .await
+                .expect("query failed");
+            assert_eq!(result.metadata.response_code, ResponseCode::NXDomain);
+            assert_eq!(result.answers.len(), 0);
+        })
         .await
-        .expect("delete failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NoError);
-
-    // next create to a non-existent RRset
-    let result = client
-        .create(record.clone(), origin.clone())
-        .await
-        .expect("create failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NoError);
-
-    record.data = RData::AAAA(AAAA::new(1, 2, 3, 4, 5, 6, 7, 8));
-    let result = client
-        .create(record.clone(), origin.clone())
-        .await
-        .expect("create failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NoError);
-
-    // verify record contents
-    let result = client
-        .delete_all(record.name.clone(), origin, DNSClass::IN)
-        .await
-        .expect("delete failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NoError);
-
-    let result = client
-        .query(record.name.clone(), record.dns_class, RecordType::A)
-        .await
-        .expect("query failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NXDomain);
-    assert_eq!(result.answers.len(), 0);
-
-    let result = client
-        .query(record.name.clone(), record.dns_class, RecordType::AAAA)
-        .await
-        .expect("query failed");
-    assert_eq!(result.metadata.response_code, ResponseCode::NXDomain);
-    assert_eq!(result.answers.len(), 0);
 }

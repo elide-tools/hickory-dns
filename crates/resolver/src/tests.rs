@@ -3,31 +3,35 @@ use test_support::subscribe;
 
 // Keep this in sync with the example in the README.
 #[cfg(feature = "tokio")]
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn readme_example() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    use crate::Resolver;
-    use crate::config::{GOOGLE, ResolverConfig};
-    use crate::net::runtime::TokioRuntimeProvider;
+            use crate::Resolver;
+            use crate::config::{GOOGLE, ResolverConfig};
+            use crate::net::runtime::TokioRuntimeProvider;
 
-    // Construct a new Resolver with default configuration options
-    let resolver = Resolver::builder_with_config(
-        ResolverConfig::udp_and_tcp(&GOOGLE),
-        TokioRuntimeProvider::default(),
-    )
-    .build()
-    .unwrap();
+            // Construct a new Resolver with default configuration options
+            let resolver = Resolver::builder_with_config(
+                ResolverConfig::udp_and_tcp(&GOOGLE),
+                TokioRuntimeProvider::default(),
+            )
+            .build()
+            .unwrap();
 
-    // On Unix/Posix systems, this will read the /etc/resolv.conf
-    // let resolver = TokioResolver::builder(TokioRuntimeProvider::default()).unwrap().build();
+            // On Unix/Posix systems, this will read the /etc/resolv.conf
+            // let resolver = TokioResolver::builder(TokioRuntimeProvider::default()).unwrap().build();
 
-    // Lookup the IP addresses associated with a name.
-    let response = resolver.lookup_ip("www.example.com.").await.unwrap();
+            // Lookup the IP addresses associated with a name.
+            let response = resolver.lookup_ip("www.example.com.").await.unwrap();
 
-    // There can be many addresses associated with the name,
-    //  this can return IPv4 and/or IPv6 addresses
-    let _address = response.iter().next().expect("no addresses returned!");
+            // There can be many addresses associated with the name,
+            //  this can return IPv4 and/or IPv6 addresses
+            let _address = response.iter().next().expect("no addresses returned!");
+        })
+        .await
 }
 
 // Keep this in sync with the example in the README.

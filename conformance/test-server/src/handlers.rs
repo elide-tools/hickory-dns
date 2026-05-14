@@ -655,7 +655,7 @@ impl DropRrsetHandler {
     }
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl Handler for DropRrsetHandler {
     async fn handle(&self, bytes: &[u8], _transport: Transport) -> Result<Option<Vec<u8>>> {
         let (future, sender) = TcpClientStream::new(
@@ -665,7 +665,7 @@ impl Handler for DropRrsetHandler {
             TokioRuntimeProvider::new(),
         );
         let (client, bg) = Client::<TokioRuntimeProvider>::new(future.await?, sender);
-        tokio::task::spawn(bg);
+        tokio::task::spawn_local(bg);
 
         let query_message = Message::from_vec(bytes).context("error parsing query into message")?;
         let query_request = DnsRequest::new(query_message, DnsRequestOptions::default());
@@ -719,7 +719,7 @@ impl BogusNoDataInsteadOfCname {
     }
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl Handler for BogusNoDataInsteadOfCname {
     async fn handle(&self, bytes: &[u8], _transport: Transport) -> Result<Option<Vec<u8>>> {
         let (future, sender) = TcpClientStream::new(
@@ -729,7 +729,7 @@ impl Handler for BogusNoDataInsteadOfCname {
             TokioRuntimeProvider::new(),
         );
         let (client, bg) = Client::<TokioRuntimeProvider>::new(future.await?, sender);
-        tokio::task::spawn(bg);
+        tokio::task::spawn_local(bg);
 
         let query_message = Message::from_vec(bytes).context("erorr parsing query into message")?;
         let query_request = DnsRequest::new(query_message, DnsRequestOptions::default());

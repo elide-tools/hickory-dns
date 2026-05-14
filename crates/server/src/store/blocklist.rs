@@ -324,7 +324,7 @@ impl BlocklistZoneHandler {
     }
 }
 
-#[async_trait::async_trait]
+#[async_trait::async_trait(?Send)]
 impl ZoneHandler for BlocklistZoneHandler {
     fn zone_type(&self) -> ZoneType {
         ZoneType::External
@@ -566,175 +566,191 @@ mod test {
     };
     use test_support::subscribe;
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_blocklist_basic() {
-        subscribe();
-        let config = BlocklistConfig {
-            wildcard_match: true,
-            min_wildcard_depth: 2,
-            lists: vec!["default/blocklist.txt".to_string()],
-            sinkhole_ipv4: None,
-            sinkhole_ipv6: None,
-            block_message: None,
-            ttl: 86_400,
-            consult_action: BlocklistConsultAction::Disabled,
-            log_clients: true,
-        };
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let config = BlocklistConfig {
+                    wildcard_match: true,
+                    min_wildcard_depth: 2,
+                    lists: vec!["default/blocklist.txt".to_string()],
+                    sinkhole_ipv4: None,
+                    sinkhole_ipv6: None,
+                    block_message: None,
+                    ttl: 86_400,
+                    consult_action: BlocklistConsultAction::Disabled,
+                    log_clients: true,
+                };
 
-        let h = handler(config);
-        let v4 = A::new(0, 0, 0, 0);
-        let v6 = AAAA::new(0, 0, 0, 0, 0, 0, 0, 0);
+                let h = handler(config);
+                let v4 = A::new(0, 0, 0, 0);
+                let v6 = AAAA::new(0, 0, 0, 0, 0, 0, 0, 0);
 
-        use RecordType::{A as Rec_A, AAAA as Rec_AAAA};
-        use TestResult::*;
-        // Test: lookup a record that is in the blocklist and that should match without a wildcard.
-        basic_test(&h, "foo.com.", Rec_A, Break, Some(v4), None, None).await;
+                use RecordType::{A as Rec_A, AAAA as Rec_AAAA};
+                use TestResult::*;
+                // Test: lookup a record that is in the blocklist and that should match without a wildcard.
+                basic_test(&h, "foo.com.", Rec_A, Break, Some(v4), None, None).await;
 
-        // test: lookup a record that is not in the blocklist. This test should fail.
-        basic_test(&h, "test.com.", Rec_A, Skip, None, None, None).await;
+                // test: lookup a record that is not in the blocklist. This test should fail.
+                basic_test(&h, "test.com.", Rec_A, Skip, None, None, None).await;
 
-        // Test: lookup a record that will match a wildcard that is in the blocklist.
-        basic_test(&h, "www.foo.com.", Rec_A, Break, Some(v4), None, None).await;
+                // Test: lookup a record that will match a wildcard that is in the blocklist.
+                basic_test(&h, "www.foo.com.", Rec_A, Break, Some(v4), None, None).await;
 
-        // Test: lookup a record that will match a wildcard that is in the blocklist.
-        basic_test(&h, "www.com.foo.com.", Rec_A, Break, Some(v4), None, None).await;
+                // Test: lookup a record that will match a wildcard that is in the blocklist.
+                basic_test(&h, "www.com.foo.com.", Rec_A, Break, Some(v4), None, None).await;
 
-        // Test: lookup a record that is in the blocklist and that should match without a wildcard.
-        basic_test(&h, "foo.com.", Rec_AAAA, Break, None, Some(v6), None).await;
+                // Test: lookup a record that is in the blocklist and that should match without a wildcard.
+                basic_test(&h, "foo.com.", Rec_AAAA, Break, None, Some(v6), None).await;
 
-        // test: lookup a record that is not in the blocklist. This test should fail.
-        basic_test(&h, "test.com.", Rec_AAAA, Skip, None, None, None).await;
+                // test: lookup a record that is not in the blocklist. This test should fail.
+                basic_test(&h, "test.com.", Rec_AAAA, Skip, None, None, None).await;
 
-        // Test: lookup a record that will match a wildcard that is in the blocklist.
-        basic_test(&h, "www.foo.com.", Rec_AAAA, Break, None, Some(v6), None).await;
+                // Test: lookup a record that will match a wildcard that is in the blocklist.
+                basic_test(&h, "www.foo.com.", Rec_AAAA, Break, None, Some(v6), None).await;
 
-        // Test: lookup a record that will match a wildcard that is in the blocklist.
-        basic_test(&h, "ab.cd.foo.com.", Rec_AAAA, Break, None, Some(v6), None).await;
+                // Test: lookup a record that will match a wildcard that is in the blocklist.
+                basic_test(&h, "ab.cd.foo.com.", Rec_AAAA, Break, None, Some(v6), None).await;
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_blocklist_wildcard_disabled() {
-        subscribe();
-        let config = BlocklistConfig {
-            min_wildcard_depth: 2,
-            wildcard_match: false,
-            lists: vec!["default/blocklist.txt".to_string()],
-            sinkhole_ipv4: Some(Ipv4Addr::new(192, 0, 2, 1)),
-            sinkhole_ipv6: Some(Ipv6Addr::new(0, 0, 0, 0, 0xc0, 0, 2, 1)),
-            block_message: Some(String::from("blocked")),
-            ttl: 86_400,
-            consult_action: BlocklistConsultAction::Disabled,
-            log_clients: true,
-        };
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let config = BlocklistConfig {
+                    min_wildcard_depth: 2,
+                    wildcard_match: false,
+                    lists: vec!["default/blocklist.txt".to_string()],
+                    sinkhole_ipv4: Some(Ipv4Addr::new(192, 0, 2, 1)),
+                    sinkhole_ipv6: Some(Ipv6Addr::new(0, 0, 0, 0, 0xc0, 0, 2, 1)),
+                    block_message: Some(String::from("blocked")),
+                    ttl: 86_400,
+                    consult_action: BlocklistConsultAction::Disabled,
+                    log_clients: true,
+                };
 
-        let msg = config.block_message.clone();
-        let h = handler(config);
-        let v4 = A::new(192, 0, 2, 1);
-        let v6 = AAAA::new(0, 0, 0, 0, 0xc0, 0, 2, 1);
+                let msg = config.block_message.clone();
+                let h = handler(config);
+                let v4 = A::new(192, 0, 2, 1);
+                let v6 = AAAA::new(0, 0, 0, 0, 0xc0, 0, 2, 1);
 
-        use RecordType::{A as Rec_A, AAAA as Rec_AAAA};
-        use TestResult::*;
+                use RecordType::{A as Rec_A, AAAA as Rec_AAAA};
+                use TestResult::*;
 
-        // Test: lookup a record that is in the blocklist and that should match without a wildcard.
-        basic_test(&h, "foo.com.", Rec_A, Break, Some(v4), None, msg.clone()).await;
+                // Test: lookup a record that is in the blocklist and that should match without a wildcard.
+                basic_test(&h, "foo.com.", Rec_A, Break, Some(v4), None, msg.clone()).await;
 
-        // Test: lookup a record that is not in the blocklist, but would match a wildcard; this
-        // should fail.
-        basic_test(&h, "www.foo.com.", Rec_A, Skip, None, None, msg.clone()).await;
+                // Test: lookup a record that is not in the blocklist, but would match a wildcard; this
+                // should fail.
+                basic_test(&h, "www.foo.com.", Rec_A, Skip, None, None, msg.clone()).await;
 
-        // Test: lookup a record that is in the blocklist and that should match without a wildcard.
-        basic_test(&h, "foo.com.", Rec_AAAA, Break, None, Some(v6), msg).await;
+                // Test: lookup a record that is in the blocklist and that should match without a wildcard.
+                basic_test(&h, "foo.com.", Rec_AAAA, Break, None, Some(v6), msg).await;
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     #[should_panic]
     async fn test_blocklist_wrong_block_message() {
-        subscribe();
-        let config = BlocklistConfig {
-            min_wildcard_depth: 2,
-            wildcard_match: false,
-            lists: vec!["default/blocklist.txt".to_string()],
-            sinkhole_ipv4: Some(Ipv4Addr::new(192, 0, 2, 1)),
-            sinkhole_ipv6: Some(Ipv6Addr::new(0, 0, 0, 0, 0xc0, 0, 2, 1)),
-            block_message: Some(String::from("blocked")),
-            ttl: 86_400,
-            consult_action: BlocklistConsultAction::Disabled,
-            log_clients: true,
-        };
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let config = BlocklistConfig {
+                    min_wildcard_depth: 2,
+                    wildcard_match: false,
+                    lists: vec!["default/blocklist.txt".to_string()],
+                    sinkhole_ipv4: Some(Ipv4Addr::new(192, 0, 2, 1)),
+                    sinkhole_ipv6: Some(Ipv6Addr::new(0, 0, 0, 0, 0xc0, 0, 2, 1)),
+                    block_message: Some(String::from("blocked")),
+                    ttl: 86_400,
+                    consult_action: BlocklistConsultAction::Disabled,
+                    log_clients: true,
+                };
 
-        let h = handler(config);
-        let sinkhole_v4 = A::new(192, 0, 2, 1);
+                let h = handler(config);
+                let sinkhole_v4 = A::new(192, 0, 2, 1);
 
-        // Test: lookup a record that is in the blocklist, but specify an incorrect block message to
-        // match.
-        basic_test(
-            &h,
-            "foo.com.",
-            RecordType::A,
-            TestResult::Break,
-            Some(sinkhole_v4),
-            None,
-            Some(String::from("wrong message")),
-        )
-        .await;
+                // Test: lookup a record that is in the blocklist, but specify an incorrect block message to
+                // match.
+                basic_test(
+                    &h,
+                    "foo.com.",
+                    RecordType::A,
+                    TestResult::Break,
+                    Some(sinkhole_v4),
+                    None,
+                    Some(String::from("wrong message")),
+                )
+                .await;
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_blocklist_hosts_format() {
-        subscribe();
-        let config = BlocklistConfig {
-            min_wildcard_depth: 2,
-            wildcard_match: true,
-            lists: vec!["default/blocklist3.txt".to_string()],
-            sinkhole_ipv4: Some(Ipv4Addr::new(192, 0, 2, 1)),
-            sinkhole_ipv6: Some(Ipv6Addr::new(0, 0, 0, 0, 0xc0, 0, 2, 1)),
-            block_message: Some(String::from("blocked")),
-            ttl: 86_400,
-            consult_action: BlocklistConsultAction::Disabled,
-            log_clients: true,
-        };
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let config = BlocklistConfig {
+                    min_wildcard_depth: 2,
+                    wildcard_match: true,
+                    lists: vec!["default/blocklist3.txt".to_string()],
+                    sinkhole_ipv4: Some(Ipv4Addr::new(192, 0, 2, 1)),
+                    sinkhole_ipv6: Some(Ipv6Addr::new(0, 0, 0, 0, 0xc0, 0, 2, 1)),
+                    block_message: Some(String::from("blocked")),
+                    ttl: 86_400,
+                    consult_action: BlocklistConsultAction::Disabled,
+                    log_clients: true,
+                };
 
-        let msg = config.block_message.clone();
-        let h = handler(config);
-        let v4 = A::new(192, 0, 2, 1);
+                let msg = config.block_message.clone();
+                let h = handler(config);
+                let v4 = A::new(192, 0, 2, 1);
 
-        use TestResult::*;
+                use TestResult::*;
 
-        // Test: lookup a record from a blocklist file in plain format (only domain) which should match without a wildcard.
-        basic_test(
-            &h,
-            "test.com.",
-            RecordType::A,
-            Break,
-            Some(v4),
-            None,
-            msg.clone(),
-        )
-        .await;
+                // Test: lookup a record from a blocklist file in plain format (only domain) which should match without a wildcard.
+                basic_test(
+                    &h,
+                    "test.com.",
+                    RecordType::A,
+                    Break,
+                    Some(v4),
+                    None,
+                    msg.clone(),
+                )
+                .await;
 
-        // Test: lookup a record from a blocklist file in hosts format (ip <space> domain) which should match without a wildcard.
-        basic_test(
-            &h,
-            "anothertest.com.",
-            RecordType::A,
-            Break,
-            Some(v4),
-            None,
-            msg.clone(),
-        )
-        .await;
+                // Test: lookup a record from a blocklist file in hosts format (ip <space> domain) which should match without a wildcard.
+                basic_test(
+                    &h,
+                    "anothertest.com.",
+                    RecordType::A,
+                    Break,
+                    Some(v4),
+                    None,
+                    msg.clone(),
+                )
+                .await;
 
-        // Test: lookup a record from a blocklist file in hosts format (ip <space> domain) which should match with a wildcard.
-        basic_test(
-            &h,
-            "yet.anothertest.com.",
-            RecordType::A,
-            Break,
-            Some(v4),
-            None,
-            msg.clone(),
-        )
-        .await;
+                // Test: lookup a record from a blocklist file in hosts format (ip <space> domain) which should match with a wildcard.
+                basic_test(
+                    &h,
+                    "yet.anothertest.com.",
+                    RecordType::A,
+                    Break,
+                    Some(v4),
+                    None,
+                    msg.clone(),
+                )
+                .await;
+            })
+            .await
     }
 
     #[test]

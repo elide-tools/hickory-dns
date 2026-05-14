@@ -1001,7 +1001,7 @@ impl<P> DerefMut for SqliteZoneHandler<P> {
     }
 }
 
-#[async_trait::async_trait]
+#[async_trait::async_trait(?Send)]
 impl<P: RuntimeProvider + Send + Sync> ZoneHandler for SqliteZoneHandler<P> {
     /// What type is this zone
     fn zone_type(&self) -> ZoneType {
@@ -1170,7 +1170,7 @@ impl<P: RuntimeProvider + Send + Sync> ZoneHandler for SqliteZoneHandler<P> {
 }
 
 #[cfg(feature = "__dnssec")]
-#[async_trait::async_trait]
+#[async_trait::async_trait(?Send)]
 impl<P: RuntimeProvider + Send + Sync> DnssecZoneHandler for SqliteZoneHandler<P> {
     /// By adding a secure key, this will implicitly enable dnssec for the zone.
     ///
@@ -1275,81 +1275,86 @@ mod tests {
         assert!(send_sync::<SqliteZoneHandler>());
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_soa_serial_is_monotonic_across_journal_recovery() {
-        let origin = Name::from_str("example.com.").unwrap();
-        let zone_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/test-data/test_configs/example.com.zone");
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let origin = Name::from_str("example.com.").unwrap();
+                let zone_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../tests/test-data/test_configs/example.com.zone");
 
-        let in_memory: InMemoryZoneHandler<TokioRuntimeProvider> = InMemoryZoneHandler::new(
-            origin.clone(),
-            zone_from_path(&zone_path, origin.clone()).unwrap(),
-            ZoneType::Primary,
-            AxfrPolicy::AllowAll,
-            #[cfg(feature = "__dnssec")]
-            None,
-        )
-        .unwrap();
+                let in_memory: InMemoryZoneHandler<TokioRuntimeProvider> =
+                    InMemoryZoneHandler::new(
+                        origin.clone(),
+                        zone_from_path(&zone_path, origin.clone()).unwrap(),
+                        ZoneType::Primary,
+                        AxfrPolicy::AllowAll,
+                        #[cfg(feature = "__dnssec")]
+                        None,
+                    )
+                    .unwrap();
 
-        // Use a file-backed journal so we can simulate a restart by reopening it.
-        let journal_path = temp_dir().join(format!(
-            "hickory-sqlite-journal-serial-test-{}-{}.sqlite",
-            process::id(),
-            SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+                // Use a file-backed journal so we can simulate a restart by reopening it.
+                let journal_path = temp_dir().join(format!(
+                    "hickory-sqlite-journal-serial-test-{}-{}.sqlite",
+                    process::id(),
+                    SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos()
+                ));
 
-        // Create a handler with journaling enabled and persist the initial zone snapshot.
-        let mut handler = SqliteZoneHandler::new(
-            in_memory,
-            AxfrPolicy::AllowAll,
-            true,  // allow_update
-            false, // dnssec disabled
-        );
-        handler
-            .set_journal(Journal::from_file(&journal_path).unwrap())
-            .await;
-        handler.persist_to_journal().await.unwrap();
+                // Create a handler with journaling enabled and persist the initial zone snapshot.
+                let mut handler = SqliteZoneHandler::new(
+                    in_memory,
+                    AxfrPolicy::AllowAll,
+                    true,  // allow_update
+                    false, // dnssec disabled
+                );
+                handler
+                    .set_journal(Journal::from_file(&journal_path).unwrap())
+                    .await;
+                handler.persist_to_journal().await.unwrap();
 
-        let s1 = handler.serial().await;
+                let s1 = handler.serial().await;
 
-        // Apply a dynamic update that modifies zone contents; this must increment SOA.
-        let update_record = Record::from_rdata(
-            Name::from_str("serialtest.example.com.").unwrap(),
-            0,
-            RData::A(Ipv4Addr::new(192, 0, 2, 55).into()),
-        );
+                // Apply a dynamic update that modifies zone contents; this must increment SOA.
+                let update_record = Record::from_rdata(
+                    Name::from_str("serialtest.example.com.").unwrap(),
+                    0,
+                    RData::A(Ipv4Addr::new(192, 0, 2, 55).into()),
+                );
 
-        assert!(
-            handler
-                .update_records(&[update_record], true)
-                .await
-                .unwrap()
-        );
-        let s2 = handler.serial().await;
-        assert_eq!(s2, s1 + 1);
+                assert!(
+                    handler
+                        .update_records(&[update_record], true)
+                        .await
+                        .unwrap()
+                );
+                let s2 = handler.serial().await;
+                assert_eq!(s2, s1 + 1);
 
-        // "Restart": recover into a new handler from the same journal.
-        let in_memory_recovered: InMemoryZoneHandler<TokioRuntimeProvider> =
-            InMemoryZoneHandler::empty(
-                origin.clone(),
-                ZoneType::Primary,
-                AxfrPolicy::AllowAll,
-                #[cfg(feature = "__dnssec")]
-                None,
-            );
-        let mut recovered =
-            SqliteZoneHandler::new(in_memory_recovered, AxfrPolicy::AllowAll, true, false);
-        recovered
-            .recover_with_journal(&Journal::from_file(&journal_path).unwrap())
+                // "Restart": recover into a new handler from the same journal.
+                let in_memory_recovered: InMemoryZoneHandler<TokioRuntimeProvider> =
+                    InMemoryZoneHandler::empty(
+                        origin.clone(),
+                        ZoneType::Primary,
+                        AxfrPolicy::AllowAll,
+                        #[cfg(feature = "__dnssec")]
+                        None,
+                    );
+                let mut recovered =
+                    SqliteZoneHandler::new(in_memory_recovered, AxfrPolicy::AllowAll, true, false);
+                recovered
+                    .recover_with_journal(&Journal::from_file(&journal_path).unwrap())
+                    .await
+                    .unwrap();
+
+                let s3 = recovered.serial().await;
+                assert_eq!(s3, s2);
+
+                let _ = remove_file(&journal_path);
+            })
             .await
-            .unwrap();
-
-        let s3 = recovered.serial().await;
-        assert_eq!(s3, s2);
-
-        let _ = remove_file(&journal_path);
     }
 }

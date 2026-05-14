@@ -25,26 +25,35 @@ use handlers::{
 };
 mod zone_file;
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let args = Args::parse();
-    let transport = args.transport;
-    let handler = args.handler.into_handler();
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let args = Args::parse();
+            let transport = args.transport;
+            let handler = args.handler.into_handler();
 
-    let mut handles = vec![];
-    if transport == TransportArg::Tcp || transport == TransportArg::Both {
-        let tcp = TcpServer::new(([0, 0, 0, 0], args.port).into()).await?;
-        handles.push(tokio::spawn(async move { tcp.run(handler).await }));
-    }
-    if transport == TransportArg::Udp || transport == TransportArg::Both {
-        let udp = UdpServer::new(([0, 0, 0, 0], args.port).into()).await?;
-        handles.push(tokio::spawn(async move { udp.run(handler).await }));
-    }
+            let mut handles = vec![];
+            if transport == TransportArg::Tcp || transport == TransportArg::Both {
+                let tcp = TcpServer::new(([0, 0, 0, 0], args.port).into()).await?;
+                handles.push(tokio::task::spawn_local(
+                    async move { tcp.run(handler).await },
+                ));
+            }
+            if transport == TransportArg::Udp || transport == TransportArg::Both {
+                let udp = UdpServer::new(([0, 0, 0, 0], args.port).into()).await?;
+                handles.push(tokio::task::spawn_local(
+                    async move { udp.run(handler).await },
+                ));
+            }
 
-    println!("TEST SERVER STARTED");
-    let _ = future::join_all(handles).await;
+            println!("TEST SERVER STARTED");
+            let _ = future::join_all(handles).await;
 
-    Ok(())
+            Ok(())
+        })
+        .await
 }
 
 #[derive(Parser)]
@@ -188,7 +197,7 @@ impl TcpServer {
     async fn run(self, handler: &'static dyn Handler) -> Result<()> {
         loop {
             let (stream, peer) = self.tcp.accept().await?;
-            tokio::spawn(async move {
+            tokio::task::spawn_local(async move {
                 let (mut stream, mut sender) =
                     TcpStream::from_stream(AsyncIoTokioAsStd(stream), peer);
 
@@ -239,15 +248,15 @@ enum Transport {
     Udp,
 }
 
-#[async_trait]
-trait Handler: Send + Sync {
+#[async_trait(?Send)]
+trait Handler {
     async fn handle(&self, bytes: &[u8], transport: Transport) -> Result<Option<Vec<u8>>>;
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl<T> Handler for T
 where
-    T: (Fn(&[u8], Transport) -> Result<Option<Vec<u8>>>) + Send + Sync + 'static,
+    T: (Fn(&[u8], Transport) -> Result<Option<Vec<u8>>>) + 'static,
 {
     async fn handle(&self, bytes: &[u8], transport: Transport) -> Result<Option<Vec<u8>>> {
         self(bytes, transport)
@@ -272,61 +281,81 @@ mod test {
 
     use crate::{Transport, base_handler};
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn tcp_msg() -> Result<()> {
-        basic_test((Ipv4Addr::LOCALHOST, 0).into(), Transport::Tcp).await
+        tokio::task::LocalSet::new()
+            .run_until(
+                async move { basic_test((Ipv4Addr::LOCALHOST, 0).into(), Transport::Tcp).await },
+            )
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn ipv6_tcp_msg() -> Result<()> {
-        basic_test((Ipv6Addr::LOCALHOST, 0).into(), Transport::Tcp).await
+        tokio::task::LocalSet::new()
+            .run_until(
+                async move { basic_test((Ipv6Addr::LOCALHOST, 0).into(), Transport::Tcp).await },
+            )
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn udp_msg() -> Result<()> {
-        basic_test((Ipv4Addr::LOCALHOST, 0).into(), Transport::Udp).await
+        tokio::task::LocalSet::new()
+            .run_until(
+                async move { basic_test((Ipv4Addr::LOCALHOST, 0).into(), Transport::Udp).await },
+            )
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn ipv6_udp_msg() -> Result<()> {
-        basic_test((Ipv6Addr::LOCALHOST, 0).into(), Transport::Udp).await
+        tokio::task::LocalSet::new()
+            .run_until(
+                async move { basic_test((Ipv6Addr::LOCALHOST, 0).into(), Transport::Udp).await },
+            )
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn multiple_tcp_msg() -> Result<()> {
-        let tcp = super::TcpServer::new((Ipv4Addr::LOCALHOST, 0).into()).await?;
-        let tcp_peer = tcp.addr()?;
-        let _handle = tokio::spawn(tcp.run(&base_handler));
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let tcp = super::TcpServer::new((Ipv4Addr::LOCALHOST, 0).into()).await?;
+                let tcp_peer = tcp.addr()?;
+                let _handle = tokio::task::spawn_local(tcp.run(&base_handler));
 
-        let (future, sender) =
-            TcpClientStream::new(tcp_peer, None, None, TokioRuntimeProvider::new());
+                let (future, sender) =
+                    TcpClientStream::new(tcp_peer, None, None, TokioRuntimeProvider::new());
 
-        let (mut client, bg) = Client::<TokioRuntimeProvider>::new(future.await?, sender);
-        let _handle = tokio::spawn(bg);
+                let (mut client, bg) = Client::<TokioRuntimeProvider>::new(future.await?, sender);
+                let _handle = tokio::task::spawn_local(bg);
 
-        let query = client.query(
-            Name::from_str("foo.example.com.").unwrap(),
-            DNSClass::IN,
-            RecordType::A,
-        );
+                let query = client.query(
+                    Name::from_str("foo.example.com.").unwrap(),
+                    DNSClass::IN,
+                    RecordType::A,
+                );
 
-        let response = query.await.unwrap();
-        if let RData::A(addr) = response.answers[0].data {
-            assert_eq!(addr, rdata::A::new(192, 0, 2, 1));
-        }
+                let response = query.await.unwrap();
+                if let RData::A(addr) = response.answers[0].data {
+                    assert_eq!(addr, rdata::A::new(192, 0, 2, 1));
+                }
 
-        let query = client.query(
-            Name::from_str("bar.example.com.").unwrap(),
-            DNSClass::IN,
-            RecordType::A,
-        );
+                let query = client.query(
+                    Name::from_str("bar.example.com.").unwrap(),
+                    DNSClass::IN,
+                    RecordType::A,
+                );
 
-        let response = query.await.unwrap();
-        if let RData::A(addr) = response.answers[0].data {
-            assert_eq!(addr, rdata::A::new(192, 0, 2, 1));
-        }
+                let response = query.await.unwrap();
+                if let RData::A(addr) = response.answers[0].data {
+                    assert_eq!(addr, rdata::A::new(192, 0, 2, 1));
+                }
 
-        Ok(())
+                Ok(())
+            })
+            .await
     }
 
     async fn basic_test(socket: SocketAddr, transport: Transport) -> Result<()> {
@@ -334,20 +363,20 @@ mod test {
             Transport::Tcp => {
                 let tcp = super::TcpServer::new(socket).await?;
                 let tcp_peer = tcp.addr()?;
-                let _handle = tokio::spawn(tcp.run(&base_handler));
+                let _handle = tokio::task::spawn_local(tcp.run(&base_handler));
                 let (future, sender) =
                     TcpClientStream::new(tcp_peer, None, None, TokioRuntimeProvider::new());
                 let (client, bg) = Client::<TokioRuntimeProvider>::new(future.await?, sender);
-                let _handle = tokio::spawn(bg);
+                let _handle = tokio::task::spawn_local(bg);
                 client
             }
             Transport::Udp => {
                 let udp = super::UdpServer::new(socket).await?;
                 let udp_peer = udp.addr()?;
-                let _handle = tokio::spawn(udp.run(&base_handler));
+                let _handle = tokio::task::spawn_local(udp.run(&base_handler));
                 let conn = UdpClientStream::builder(udp_peer, TokioRuntimeProvider::new()).build();
                 let (client, bg) = Client::from_sender(conn);
-                let _handle = tokio::spawn(bg);
+                let _handle = tokio::task::spawn_local(bg);
                 client
             }
         };

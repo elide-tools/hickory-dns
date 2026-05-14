@@ -106,7 +106,7 @@ impl RuntimeProvider for MockRuntimeProvider {
         _server_addr: SocketAddr,
         _bind_addr: Option<SocketAddr>,
         _wait_for: Option<std::time::Duration>,
-    ) -> Pin<Box<dyn Send + Future<Output = Result<Self::Tcp, io::Error>>>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Self::Tcp, io::Error>>>> {
         Box::pin(async { Ok(TcpPlaceholder) })
     }
 
@@ -114,7 +114,7 @@ impl RuntimeProvider for MockRuntimeProvider {
         &self,
         _local_addr: SocketAddr,
         _server_addr: SocketAddr,
-    ) -> Pin<Box<dyn Send + Future<Output = Result<Self::Udp, io::Error>>>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Self::Udp, io::Error>>>> {
         Box::pin(async { Ok(UdpPlaceholder) })
     }
 }
@@ -126,7 +126,7 @@ pub struct MockConnProvider<O: OnSend + Unpin> {
 
 impl<O: OnSend + Unpin> ConnectionProvider for MockConnProvider<O> {
     type Conn = MockClientHandle<O>;
-    type FutureConn = Pin<Box<dyn Send + Future<Output = Result<Self::Conn, NetError>>>>;
+    type FutureConn = Pin<Box<dyn Future<Output = Result<Self::Conn, NetError>>>>;
     type RuntimeProvider = MockRuntimeProvider;
 
     fn new_connection(
@@ -183,7 +183,7 @@ impl<O: OnSend> MockClientHandle<O> {
 }
 
 impl<O: OnSend + Unpin> DnsHandle for MockClientHandle<O> {
-    type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, NetError>> + Send>>;
+    type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, NetError>>>>;
     type Runtime = MockRuntimeProvider;
 
     fn send(&self, _: DnsRequest) -> Self::Response {

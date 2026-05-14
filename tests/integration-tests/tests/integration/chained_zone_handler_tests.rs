@@ -22,136 +22,140 @@ use hickory_server::{
 use test_support::subscribe;
 
 /// Tests for the chained zone handler catalog.
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn chained_zone_handler_test() {
-    subscribe();
-    let mut catalog = Catalog::new();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            let mut catalog = Catalog::new();
 
-    let all_zeros = A::new(0, 0, 0, 0);
-    let pri_lookup_ip = A::new(192, 0, 2, 1);
-    let sec_lookup_ip = A::new(192, 0, 2, 2);
-    let sec_consult_ip = A::new(192, 0, 2, 3);
+            let all_zeros = A::new(0, 0, 0, 0);
+            let pri_lookup_ip = A::new(192, 0, 2, 1);
+            let sec_lookup_ip = A::new(192, 0, 2, 2);
+            let sec_consult_ip = A::new(192, 0, 2, 3);
 
-    let pri_lookup_records = vec![
-        (
-            "primaryonly.example.com.",
-            Some((ResponseType::ContinueOk, pri_lookup_ip)),
-        ),
-        (
-            "primaryerr.example.com.",
-            Some((ResponseType::ContinueErr, all_zeros)),
-        ),
-        (
-            "breakerr.example.com.",
-            Some((ResponseType::BreakErr, all_zeros)),
-        ),
-        (
-            "continueboth.example.com.",
-            Some((ResponseType::ContinueOk, pri_lookup_ip)),
-        ),
-        (
-            "overwrite.example.com.",
-            Some((ResponseType::ContinueOk, pri_lookup_ip)),
-        ),
-        (
-            "breakok.example.com.",
-            Some((ResponseType::BreakOk, pri_lookup_ip)),
-        ),
-        (
-            "skipboth.example.com.",
-            Some((ResponseType::Skip, all_zeros)),
-        ),
-        (
-            "skipprimary.example.com.",
-            Some((ResponseType::Skip, all_zeros)),
-        ),
-    ];
+            let pri_lookup_records = vec![
+                (
+                    "primaryonly.example.com.",
+                    Some((ResponseType::ContinueOk, pri_lookup_ip)),
+                ),
+                (
+                    "primaryerr.example.com.",
+                    Some((ResponseType::ContinueErr, all_zeros)),
+                ),
+                (
+                    "breakerr.example.com.",
+                    Some((ResponseType::BreakErr, all_zeros)),
+                ),
+                (
+                    "continueboth.example.com.",
+                    Some((ResponseType::ContinueOk, pri_lookup_ip)),
+                ),
+                (
+                    "overwrite.example.com.",
+                    Some((ResponseType::ContinueOk, pri_lookup_ip)),
+                ),
+                (
+                    "breakok.example.com.",
+                    Some((ResponseType::BreakOk, pri_lookup_ip)),
+                ),
+                (
+                    "skipboth.example.com.",
+                    Some((ResponseType::Skip, all_zeros)),
+                ),
+                (
+                    "skipprimary.example.com.",
+                    Some((ResponseType::Skip, all_zeros)),
+                ),
+            ];
 
-    let pri_consult_records = vec![
-        ("breakok.example.com.", None),
-        ("overwrite.example.com.", None),
-    ];
+            let pri_consult_records = vec![
+                ("breakok.example.com.", None),
+                ("overwrite.example.com.", None),
+            ];
 
-    let sec_lookup_records = vec![
-        (
-            "continueboth.example.com.",
-            Some((ResponseType::ContinueOk, sec_lookup_ip)),
-        ),
-        (
-            "breakok.example.com.",
-            Some((ResponseType::BreakOk, sec_lookup_ip)),
-        ),
-        (
-            "skipboth.example.com.",
-            Some((ResponseType::Skip, all_zeros)),
-        ),
-        (
-            "skipprimary.example.com.",
-            Some((ResponseType::ContinueOk, sec_lookup_ip)),
-        ),
-    ];
+            let sec_lookup_records = vec![
+                (
+                    "continueboth.example.com.",
+                    Some((ResponseType::ContinueOk, sec_lookup_ip)),
+                ),
+                (
+                    "breakok.example.com.",
+                    Some((ResponseType::BreakOk, sec_lookup_ip)),
+                ),
+                (
+                    "skipboth.example.com.",
+                    Some((ResponseType::Skip, all_zeros)),
+                ),
+                (
+                    "skipprimary.example.com.",
+                    Some((ResponseType::ContinueOk, sec_lookup_ip)),
+                ),
+            ];
 
-    let sec_consult_records = vec![
-        ("breakok.example.com.", None),
-        (
-            "overwrite.example.com.",
-            Some((ResponseType::ContinueOk, sec_consult_ip)),
-        ),
-        (
-            "primaryerr.example.com.",
-            Some((ResponseType::ContinueOk, sec_consult_ip)),
-        ),
-        (
-            "breakerr.example.com.",
-            Some((ResponseType::ContinueOk, sec_consult_ip)),
-        ),
-    ];
+            let sec_consult_records = vec![
+                ("breakok.example.com.", None),
+                (
+                    "overwrite.example.com.",
+                    Some((ResponseType::ContinueOk, sec_consult_ip)),
+                ),
+                (
+                    "primaryerr.example.com.",
+                    Some((ResponseType::ContinueOk, sec_consult_ip)),
+                ),
+                (
+                    "breakerr.example.com.",
+                    Some((ResponseType::ContinueOk, sec_consult_ip)),
+                ),
+            ];
 
-    let primary_handler = TestZoneHandler::new(
-        Name::from_ascii("example.com.").unwrap(),
-        pri_lookup_records,
-        pri_consult_records,
-    );
+            let primary_handler = TestZoneHandler::new(
+                Name::from_ascii("example.com.").unwrap(),
+                pri_lookup_records,
+                pri_consult_records,
+            );
 
-    let secondary_handler = TestZoneHandler::new(
-        Name::from_ascii("example.com.").unwrap(),
-        sec_lookup_records,
-        sec_consult_records,
-    );
+            let secondary_handler = TestZoneHandler::new(
+                Name::from_ascii("example.com.").unwrap(),
+                sec_lookup_records,
+                sec_consult_records,
+            );
 
-    catalog.upsert(
-        primary_handler.origin().clone(),
-        vec![Arc::new(primary_handler), Arc::new(secondary_handler)],
-    );
+            catalog.upsert(
+                primary_handler.origin().clone(),
+                vec![Arc::new(primary_handler), Arc::new(secondary_handler)],
+            );
 
-    // First test - the record only exists in the primary zone handler
-    basic_test(&catalog, "primaryonly.example.com.", pri_lookup_ip).await;
+            // First test - the record only exists in the primary zone handler
+            basic_test(&catalog, "primaryonly.example.com.", pri_lookup_ip).await;
 
-    // Second test -- the record exists in both zone handlers; confirm the primary zone handler data
-    // is returned
-    basic_test(&catalog, "continueboth.example.com.", pri_lookup_ip).await;
+            // Second test -- the record exists in both zone handlers; confirm the primary zone handler data
+            // is returned
+            basic_test(&catalog, "continueboth.example.com.", pri_lookup_ip).await;
 
-    // Third test -- the record exists in the primary zone handler, but is overwritten by a record
-    // in the secondary zone handler
-    basic_test(&catalog, "overwrite.example.com.", sec_consult_ip).await;
+            // Third test -- the record exists in the primary zone handler, but is overwritten by a record
+            // in the secondary zone handler
+            basic_test(&catalog, "overwrite.example.com.", sec_consult_ip).await;
 
-    // Fourth test -- the record exists in the primary zone handler and is returned with Break -
-    // verify consult methods are not consulted for any zone handler.
-    basic_test(&catalog, "breakok.example.com.", pri_lookup_ip).await;
+            // Fourth test -- the record exists in the primary zone handler and is returned with Break -
+            // verify consult methods are not consulted for any zone handler.
+            basic_test(&catalog, "breakok.example.com.", pri_lookup_ip).await;
 
-    // Fifth test -- primary returns skip, and the second zone handler has the record - verify the
-    // rdata from the secondary zone handler is returned.
-    basic_test(&catalog, "skipprimary.example.com.", sec_lookup_ip).await;
+            // Fifth test -- primary returns skip, and the second zone handler has the record - verify the
+            // rdata from the secondary zone handler is returned.
+            basic_test(&catalog, "skipprimary.example.com.", sec_lookup_ip).await;
 
-    // Sixth test - both zone handlers skip.  Verify the catalog returns Servfail
-    error_test(&catalog, "skipboth.example.com.", ResponseCode::ServFail).await;
+            // Sixth test - both zone handlers skip.  Verify the catalog returns Servfail
+            error_test(&catalog, "skipboth.example.com.", ResponseCode::ServFail).await;
 
-    // Seventh test -- Primary returns Continue(Err), secondary returns Ok with a record
-    basic_test(&catalog, "primaryerr.example.com.", sec_consult_ip).await;
+            // Seventh test -- Primary returns Continue(Err), secondary returns Ok with a record
+            basic_test(&catalog, "primaryerr.example.com.", sec_consult_ip).await;
 
-    // Eighth test -- Primary returns Break(Err); secondary consult WOULD result in a record
-    // returned; verify no records
-    error_test(&catalog, "breakerr.example.com.", ResponseCode::NXDomain).await;
+            // Eighth test -- Primary returns Break(Err); secondary consult WOULD result in a record
+            // returned; verify no records
+            error_test(&catalog, "breakerr.example.com.", ResponseCode::NXDomain).await;
+        })
+        .await
 }
 
 struct TestZoneHandler {
@@ -172,7 +176,7 @@ impl TestZoneHandler {
     }
 }
 
-#[async_trait::async_trait]
+#[async_trait::async_trait(?Send)]
 impl ZoneHandler for TestZoneHandler {
     fn origin(&self) -> &LowerName {
         &self.origin

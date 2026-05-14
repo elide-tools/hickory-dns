@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures_util::{
-    future::{BoxFuture, Future},
+    future::{Future, LocalBoxFuture},
     ready,
     stream::Stream,
 };
@@ -27,7 +27,7 @@ use crate::udp::MAX_RECEIVE_BUFFER_SIZE;
 use crate::xfer::{BufDnsStreamHandle, StreamReceiver};
 
 /// Trait for UdpSocket
-#[async_trait]
+#[async_trait(?Send)]
 pub trait UdpSocket: DnsUdpSocket {
     /// setups up a "client" udp connection that will only receive packets from the associated address
     async fn connect(addr: SocketAddr) -> io::Result<Self>;
@@ -81,7 +81,7 @@ impl<P: RuntimeProvider> UdpStream<P> {
         os_port_selection: bool,
         provider: P,
     ) -> (
-        BoxFuture<'static, Result<Self, NetError>>,
+        LocalBoxFuture<'static, Result<Self, NetError>>,
         BufDnsStreamHandle,
     ) {
         let (message_sender, outbound_messages) = BufDnsStreamHandle::new(remote_addr);
@@ -198,7 +198,7 @@ pub(crate) struct NextRandomUdpSocket<P: RuntimeProvider> {
     /// Number of unsuccessful attempts to pick a port.
     attempted: usize,
     #[allow(clippy::type_complexity)]
-    future: Option<Pin<Box<dyn Send + Future<Output = Result<P::Udp, NetError>>>>>,
+    future: Option<Pin<Box<dyn Future<Output = Result<P::Udp, NetError>>>>>,
     avoid_local_ports: Arc<HashSet<u16>>,
     os_port_selection: bool,
 }
@@ -307,7 +307,7 @@ impl<P: RuntimeProvider> Future for NextRandomUdpSocket<P> {
 const ATTEMPT_RANDOM: usize = 10;
 
 #[cfg(feature = "tokio")]
-#[async_trait]
+#[async_trait(?Send)]
 impl UdpSocket for tokio::net::UdpSocket {
     /// sets up up a "client" udp connection that will only receive packets from the associated address
     ///
@@ -337,7 +337,7 @@ impl UdpSocket for tokio::net::UdpSocket {
 }
 
 #[cfg(feature = "tokio")]
-#[async_trait]
+#[async_trait(?Send)]
 impl DnsUdpSocket for tokio::net::UdpSocket {
     type Time = crate::runtime::TokioTime;
 
@@ -375,24 +375,36 @@ mod tests {
         udp::tests::{next_random_socket_test, udp_stream_test},
     };
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_next_random_socket() {
-        subscribe();
-        let provider = TokioRuntimeProvider::new();
-        next_random_socket_test(provider).await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let provider = TokioRuntimeProvider::new();
+                next_random_socket_test(provider).await;
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_udp_stream_ipv4() {
-        subscribe();
-        let provider = TokioRuntimeProvider::new();
-        udp_stream_test(IpAddr::V4(Ipv4Addr::LOCALHOST), provider).await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let provider = TokioRuntimeProvider::new();
+                udp_stream_test(IpAddr::V4(Ipv4Addr::LOCALHOST), provider).await;
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_udp_stream_ipv6() {
-        subscribe();
-        let provider = TokioRuntimeProvider::new();
-        udp_stream_test(IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)), provider).await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let provider = TokioRuntimeProvider::new();
+                udp_stream_test(IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)), provider).await;
+            })
+            .await
     }
 }

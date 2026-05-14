@@ -54,7 +54,7 @@ pub struct Catalog {
     metrics: CatalogMetrics,
 }
 
-#[async_trait::async_trait]
+#[async_trait::async_trait(?Send)]
 impl RequestHandler for Catalog {
     /// Determines what needs to happen given the type of request, i.e. Query or Update.
     ///
@@ -1255,118 +1255,126 @@ mod tests {
     use crate::store::in_memory::InMemoryZoneHandler;
     use crate::zone_handler::AxfrPolicy;
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_build_forwarded_response_preserves_sections() {
-        // Create a DNS message with records in all three sections
-        let query = Query::new(Name::from_str("example.com.").unwrap(), RecordType::A);
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                // Create a DNS message with records in all three sections
+                let query = Query::new(Name::from_str("example.com.").unwrap(), RecordType::A);
 
-        // Create a Lookup from the query
-        let mut lookup =
-            Lookup::from_rdata(query.clone(), RData::A(A(Ipv4Addr::new(192, 0, 2, 1))));
+                // Create a Lookup from the query
+                let mut lookup =
+                    Lookup::from_rdata(query.clone(), RData::A(A(Ipv4Addr::new(192, 0, 2, 1))));
 
-        // Add authority record (SOA)
-        lookup.extend_authorities([Record::from_rdata(
-            Name::from_str("example.com.").unwrap(),
-            3600,
-            RData::SOA(SOA::new(
-                Name::from_str("ns.example.com.").unwrap(),
-                Name::from_str("admin.example.com.").unwrap(),
-                1,
-                3600,
-                1800,
-                604800,
-                86400,
-            )),
-        )]);
+                // Add authority record (SOA)
+                lookup.extend_authorities([Record::from_rdata(
+                    Name::from_str("example.com.").unwrap(),
+                    3600,
+                    RData::SOA(SOA::new(
+                        Name::from_str("ns.example.com.").unwrap(),
+                        Name::from_str("admin.example.com.").unwrap(),
+                        1,
+                        3600,
+                        1800,
+                        604800,
+                        86400,
+                    )),
+                )]);
 
-        // Add additional record (glue)
-        lookup.extend_additionals([Record::from_rdata(
-            Name::from_str("ns.example.com.").unwrap(),
-            3600,
-            RData::A(A(Ipv4Addr::new(192, 0, 2, 2))),
-        )]);
+                // Add additional record (glue)
+                lookup.extend_additionals([Record::from_rdata(
+                    Name::from_str("ns.example.com.").unwrap(),
+                    3600,
+                    RData::A(A(Ipv4Addr::new(192, 0, 2, 2))),
+                )]);
 
-        // Wrap it in AuthLookup::Resolved
-        let auth_lookup = AuthLookup::Resolved(lookup);
+                // Wrap it in AuthLookup::Resolved
+                let auth_lookup = AuthLookup::Resolved(lookup);
 
-        // Build the forwarded response
-        let mut request_meta = Metadata::new(1234, MessageType::Query, OpCode::Query);
-        request_meta.recursion_desired = true;
-        let query_lower = LowerQuery::from(query);
+                // Build the forwarded response
+                let mut request_meta = Metadata::new(1234, MessageType::Query, OpCode::Query);
+                request_meta.recursion_desired = true;
+                let query_lower = LowerQuery::from(query);
 
-        let message = build_forwarded_response(
-            Ok(auth_lookup),
-            &request_meta,
-            #[cfg(feature = "__dnssec")]
-            false,
-            &query_lower,
-            LookupOptions::default(),
-        )
-        .await;
+                let message = build_forwarded_response(
+                    Ok(auth_lookup),
+                    &request_meta,
+                    #[cfg(feature = "__dnssec")]
+                    false,
+                    &query_lower,
+                    LookupOptions::default(),
+                )
+                .await;
 
-        // Verify that all sections were preserved
-        assert!(
-            !message.answers.is_empty(),
-            "Answers section should not be empty"
-        );
+                // Verify that all sections were preserved
+                assert!(
+                    !message.answers.is_empty(),
+                    "Answers section should not be empty"
+                );
 
-        // Check that we have authorities
-        let authorities_count = message.authorities.len();
-        assert!(
-            authorities_count > 0,
-            "Authorities section should not be empty, got {} records",
-            authorities_count
-        );
+                // Check that we have authorities
+                let authorities_count = message.authorities.len();
+                assert!(
+                    authorities_count > 0,
+                    "Authorities section should not be empty, got {} records",
+                    authorities_count
+                );
 
-        // Check that we have additionals
-        let additionals_count = message.additionals.len();
-        assert!(
-            additionals_count > 0,
-            "Additionals section should not be empty, got {} records",
-            additionals_count
-        );
+                // Check that we have additionals
+                let additionals_count = message.additionals.len();
+                assert!(
+                    additionals_count > 0,
+                    "Additionals section should not be empty, got {} records",
+                    additionals_count
+                );
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_build_authoritative_response_referral() {
-        let origin = Name::from_str("example.com.").unwrap();
-        let sub = Name::from_str("sub.example.com.").unwrap();
-        let ns_name = Name::from_str("ns.example.com.").unwrap();
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let origin = Name::from_str("example.com.").unwrap();
+                let sub = Name::from_str("sub.example.com.").unwrap();
+                let ns_name = Name::from_str("ns.example.com.").unwrap();
 
-        let ns_record = Record::from_rdata(sub.clone(), 3600, RData::NS(NS(ns_name)));
-        let record_set = RecordSet::from(ns_record);
+                let ns_record = Record::from_rdata(sub.clone(), 3600, RData::NS(NS(ns_name)));
+                let record_set = RecordSet::from(ns_record);
 
-        let auth_lookup = AuthLookup::Records {
-            answers: LookupRecords::new(LookupOptions::default(), Arc::new(record_set)),
-            additionals: None,
-        };
+                let auth_lookup = AuthLookup::Records {
+                    answers: LookupRecords::new(LookupOptions::default(), Arc::new(record_set)),
+                    additionals: None,
+                };
 
-        let handler = InMemoryZoneHandler::<TokioRuntimeProvider>::empty(
-            origin.clone(),
-            ZoneType::Primary,
-            AxfrPolicy::Deny,
-            #[cfg(feature = "__dnssec")]
-            None,
-        );
+                let handler = InMemoryZoneHandler::<TokioRuntimeProvider>::empty(
+                    origin.clone(),
+                    ZoneType::Primary,
+                    AxfrPolicy::Deny,
+                    #[cfg(feature = "__dnssec")]
+                    None,
+                );
 
-        let metadata = Metadata::new(0, MessageType::Query, OpCode::Query);
-        let query = LowerQuery::from(Query::new(
-            Name::from_str("www.sub.example.com.").unwrap(),
-            RecordType::A,
-        ));
+                let metadata = Metadata::new(0, MessageType::Query, OpCode::Query);
+                let query = LowerQuery::from(Query::new(
+                    Name::from_str("www.sub.example.com.").unwrap(),
+                    RecordType::A,
+                ));
 
-        let message = build_authoritative_response(
-            Ok(auth_lookup),
-            &handler,
-            &metadata,
-            LookupOptions::default(),
-            0,
-            &query,
-        )
-        .await;
+                let message = build_authoritative_response(
+                    Ok(auth_lookup),
+                    &handler,
+                    &metadata,
+                    LookupOptions::default(),
+                    0,
+                    &query,
+                )
+                .await;
 
-        assert!(message.answers.is_empty());
-        assert!(!message.authorities.is_empty());
-        assert_eq!(message.authorities[0].record_type(), RecordType::NS);
+                assert!(message.answers.is_empty());
+                assert!(!message.authorities.is_empty());
+                assert_eq!(message.authorities[0].record_type(), RecordType::NS);
+            })
+            .await
     }
 }

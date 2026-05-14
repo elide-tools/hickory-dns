@@ -408,8 +408,13 @@ impl FetchKeysOpt {
 }
 
 /// Run the resolve program
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 pub async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let local = tokio::task::LocalSet::new();
+    local.run_until(main_inner()).await
+}
+
+async fn main_inner() -> Result<(), Box<dyn std::error::Error>> {
     let opts: Opts = Opts::parse();
 
     // enable logging early
@@ -438,7 +443,7 @@ async fn udp<P: RuntimeProvider>(
     println!("; using udp:{nameserver}");
     let stream = UdpClientStream::builder(nameserver, provider).build();
     let (client, bg) = Client::<P>::from_sender(stream);
-    let handle = tokio::spawn(bg);
+    let handle = tokio::task::spawn_local(bg);
     handle_request(opts.class, opts.command, client).await?;
     drop(handle);
 
@@ -455,7 +460,7 @@ async fn tcp<P: RuntimeProvider>(
     let (future, sender) = TcpClientStream::new(nameserver, None, None, provider);
     let (client, bg) = Client::<P>::new(future.await?, sender);
 
-    let handle = tokio::spawn(bg);
+    let handle = tokio::task::spawn_local(bg);
     handle_request(opts.class, opts.command, client).await?;
     drop(handle);
 
@@ -496,7 +501,7 @@ async fn tls<P: RuntimeProvider>(
     let (future, sender) = tls_client_connect(nameserver, server_name, config, provider);
     let (client, bg) = Client::<P>::new(future.await?, sender);
 
-    let handle = tokio::spawn(bg);
+    let handle = tokio::task::spawn_local(bg);
     handle_request(opts.class, opts.command, client).await?;
     drop(handle);
 
@@ -540,7 +545,7 @@ async fn https<P: RuntimeProvider>(
         .build(nameserver, Arc::from(dns_name), Arc::from(http_endpoint))
         .await?;
     let (client, bg) = Client::<P>::from_sender(sender);
-    let handle = tokio::spawn(bg);
+    let handle = tokio::task::spawn_local(bg);
 
     handle_request(opts.class, opts.command, client).await?;
     drop(handle);
@@ -576,7 +581,7 @@ async fn quic(opts: Opts) -> Result<(), Box<dyn std::error::Error>> {
         .build(nameserver, Arc::from(dns_name))
         .await?;
     let (client, bg) = Client::<TokioRuntimeProvider>::from_sender(sender);
-    let handle = tokio::spawn(bg);
+    let handle = tokio::task::spawn_local(bg);
 
     handle_request(opts.class, opts.command, client).await?;
     drop(handle);
@@ -615,7 +620,7 @@ async fn h3(opts: Opts) -> Result<(), Box<dyn std::error::Error>> {
         .build(nameserver, Arc::from(dns_name), Arc::from(http_endpoint))
         .await?;
     let (client, bg) = Client::<TokioRuntimeProvider>::from_sender(sender);
-    let handle = tokio::spawn(bg);
+    let handle = tokio::task::spawn_local(bg);
 
     handle_request(opts.class, opts.command, client).await?;
     drop(handle);

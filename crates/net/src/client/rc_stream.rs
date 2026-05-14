@@ -17,8 +17,8 @@ use futures_util::{FutureExt, ready};
 #[must_use = "stream do nothing unless polled"]
 pub(crate) struct RcStream<S: Stream>
 where
-    S: Stream + Send + Unpin,
-    S::Item: Clone + Send,
+    S: Stream + Unpin,
+    S::Item: Clone,
 {
     stream_and_result: Arc<Mutex<(Fuse<S>, Vec<S::Item>)>>,
     pos: usize,
@@ -26,8 +26,8 @@ where
 
 pub(crate) fn rc_stream<S>(stream: S) -> RcStream<S>
 where
-    S: Stream + Unpin + Send,
-    S::Item: Clone + Send,
+    S: Stream + Unpin,
+    S::Item: Clone,
 {
     let stream_and_result = Arc::new(Mutex::new((stream.fuse(), vec![])));
 
@@ -39,8 +39,8 @@ where
 
 impl<S> Stream for RcStream<S>
 where
-    S: Stream + Send + Unpin,
-    S::Item: Clone + Send,
+    S: Stream + Unpin,
+    S::Item: Clone,
 {
     type Item = S::Item;
 
@@ -72,8 +72,8 @@ where
 
 impl<S> Clone for RcStream<S>
 where
-    S: Stream + Send + Unpin,
-    S::Item: Clone + Send + Unpin,
+    S: Stream + Unpin,
+    S::Item: Clone + Unpin,
 {
     fn clone(&self) -> Self {
         Self {

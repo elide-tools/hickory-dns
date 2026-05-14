@@ -142,7 +142,7 @@ impl<P: RuntimeProvider> DnsHandle for Client<P> {
 impl<T> ClientHandle for T where T: DnsHandle {}
 
 /// A trait for implementing high level functions of DNS.
-pub trait ClientHandle: 'static + Clone + DnsHandle + Send {
+pub trait ClientHandle: 'static + Clone + DnsHandle {
     /// A *classic* DNS query
     ///
     /// *Note* As of now, this will not recurse on PTR or CNAME record responses, that is up to
@@ -581,11 +581,11 @@ pub trait ClientHandle: 'static + Clone + DnsHandle + Send {
 #[must_use = "stream do nothing unless polled"]
 pub struct ClientStreamingResponse<R>(pub(crate) R)
 where
-    R: Stream<Item = Result<DnsResponse, ProtoError>> + Send + Unpin + 'static;
+    R: Stream<Item = Result<DnsResponse, ProtoError>> + Unpin + 'static;
 
 impl<R> Stream for ClientStreamingResponse<R>
 where
-    R: Stream<Item = Result<DnsResponse, ProtoError>> + Send + Unpin + 'static,
+    R: Stream<Item = Result<DnsResponse, ProtoError>> + Unpin + 'static,
 {
     type Item = Result<DnsResponse, ProtoError>;
 
@@ -598,11 +598,11 @@ where
 #[must_use = "futures do nothing unless polled"]
 pub struct ClientResponse<R>(pub(crate) R)
 where
-    R: Stream<Item = Result<DnsResponse, NetError>> + Send + Unpin + 'static;
+    R: Stream<Item = Result<DnsResponse, NetError>> + Unpin + 'static;
 
 impl<R> Future for ClientResponse<R>
 where
-    R: Stream<Item = Result<DnsResponse, NetError>> + Send + Unpin + 'static,
+    R: Stream<Item = Result<DnsResponse, NetError>> + Unpin + 'static,
 {
     type Output = Result<DnsResponse, NetError>;
 
@@ -620,14 +620,14 @@ where
 #[must_use = "stream do nothing unless polled"]
 pub struct ClientStreamXfr<R>
 where
-    R: Stream<Item = Result<DnsResponse, NetError>> + Send + Unpin + 'static,
+    R: Stream<Item = Result<DnsResponse, NetError>> + Unpin + 'static,
 {
     state: ClientStreamXfrState<R>,
 }
 
 impl<R> ClientStreamXfr<R>
 where
-    R: Stream<Item = Result<DnsResponse, NetError>> + Send + Unpin + 'static,
+    R: Stream<Item = Result<DnsResponse, NetError>> + Unpin + 'static,
 {
     fn new(inner: R, maybe_incr: bool) -> Self {
         Self {
@@ -799,7 +799,7 @@ impl<R> ClientStreamXfrState<R> {
 
 impl<R> Stream for ClientStreamXfr<R>
 where
-    R: Stream<Item = Result<DnsResponse, NetError>> + Send + Unpin + 'static,
+    R: Stream<Item = Result<DnsResponse, NetError>> + Unpin + 'static,
 {
     type Item = Result<DnsResponse, NetError>;
 

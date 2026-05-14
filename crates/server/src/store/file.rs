@@ -118,7 +118,7 @@ impl DerefMut for FileZoneHandler {
     }
 }
 
-#[async_trait::async_trait]
+#[async_trait::async_trait(?Send)]
 impl ZoneHandler for FileZoneHandler {
     /// What type is this zone
     fn zone_type(&self) -> ZoneType {
@@ -231,7 +231,7 @@ impl ZoneHandler for FileZoneHandler {
 }
 
 #[cfg(feature = "__dnssec")]
-#[async_trait::async_trait]
+#[async_trait::async_trait(?Send)]
 impl DnssecZoneHandler for FileZoneHandler {
     /// Add Signer
     async fn add_zone_signing_key(&self, signer: DnssecSigner) -> DnsSecResult<()> {

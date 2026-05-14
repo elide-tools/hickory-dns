@@ -235,8 +235,13 @@ async fn execute_query(
 }
 
 /// Run the resolve program
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 pub async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let local = tokio::task::LocalSet::new();
+    local.run_until(main_inner()).await
+}
+
+async fn main_inner() -> Result<(), Box<dyn std::error::Error>> {
     let opts: Opts = Opts::parse();
 
     // enable logging early
@@ -337,7 +342,9 @@ pub async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let (happy, reverse, ty) = (opts.happy, opts.reverse, opts.ty);
             log_query(&name, ty, &name_servers, &opts);
             let resolver = resolver_arc.clone();
-            taskset.spawn(async move { execute_query(resolver, name, happy, reverse, ty).await });
+            taskset.spawn_local(
+                async move { execute_query(resolver, name, happy, reverse, ty).await },
+            );
             loop {
                 tokio::select! {
                     _ = timer.tick() => break,

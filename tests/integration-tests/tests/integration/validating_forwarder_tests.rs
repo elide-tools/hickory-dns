@@ -39,126 +39,166 @@ use hickory_server::{
     zone_handler::{AxfrPolicy, Catalog, ZoneType},
 };
 use test_support::subscribe;
-use tokio::{net::UdpSocket, spawn};
+use tokio::{net::UdpSocket, task::spawn_local as spawn};
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn query_validate_true_signed_zone_with_soa() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let (name_server_addr, _name_server_future, public_key) =
-        setup_authoritative_server(true, true).await;
-    let (mut client, _forwarder_future) =
-        setup_client_forwarder(name_server_addr, Some(&public_key)).await;
-    let response = client
-        .query(Name::root(), DNSClass::IN, RecordType::A)
+            let (name_server_addr, _name_server_future, public_key) =
+                setup_authoritative_server(true, true).await;
+            let (mut client, _forwarder_future) =
+                setup_client_forwarder(name_server_addr, Some(&public_key)).await;
+            let response = client
+                .query(Name::root(), DNSClass::IN, RecordType::A)
+                .await
+                .unwrap();
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+            assert!(answered_a_1234(response));
+        })
         .await
-        .unwrap();
-    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
-    assert!(answered_a_1234(response));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn query_validate_true_signed_zone_no_soa() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let (name_server_addr, _name_server_future, public_key) =
-        setup_authoritative_server(true, false).await;
-    let (mut client, _forwarder_future) =
-        setup_client_forwarder(name_server_addr, Some(&public_key)).await;
-    let response = client
-        .query(Name::root(), DNSClass::IN, RecordType::A)
+            let (name_server_addr, _name_server_future, public_key) =
+                setup_authoritative_server(true, false).await;
+            let (mut client, _forwarder_future) =
+                setup_client_forwarder(name_server_addr, Some(&public_key)).await;
+            let response = client
+                .query(Name::root(), DNSClass::IN, RecordType::A)
+                .await
+                .unwrap();
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+            assert!(answered_a_1234(response));
+        })
         .await
-        .unwrap();
-    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
-    assert!(answered_a_1234(response));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn query_validate_true_unsigned_zone_with_soa() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let (name_server_addr, _name_server_future, public_key) =
-        setup_authoritative_server(false, true).await;
-    let (mut client, _forwarder_future) =
-        setup_client_forwarder(name_server_addr, Some(&public_key)).await;
-    let response = client
-        .query(Name::root(), DNSClass::IN, RecordType::A)
+            let (name_server_addr, _name_server_future, public_key) =
+                setup_authoritative_server(false, true).await;
+            let (mut client, _forwarder_future) =
+                setup_client_forwarder(name_server_addr, Some(&public_key)).await;
+            let response = client
+                .query(Name::root(), DNSClass::IN, RecordType::A)
+                .await
+                .unwrap();
+            assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
+            assert!(response.answers.is_empty());
+        })
         .await
-        .unwrap();
-    assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
-    assert!(response.answers.is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn query_validate_true_unsigned_zone_no_soa() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let (name_server_addr, _name_server_future, public_key) =
-        setup_authoritative_server(false, false).await;
-    let (mut client, _forwarder_future) =
-        setup_client_forwarder(name_server_addr, Some(&public_key)).await;
-    let response = client
-        .query(Name::root(), DNSClass::IN, RecordType::A)
+            let (name_server_addr, _name_server_future, public_key) =
+                setup_authoritative_server(false, false).await;
+            let (mut client, _forwarder_future) =
+                setup_client_forwarder(name_server_addr, Some(&public_key)).await;
+            let response = client
+                .query(Name::root(), DNSClass::IN, RecordType::A)
+                .await
+                .unwrap();
+            assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
+            assert!(response.answers.is_empty());
+        })
         .await
-        .unwrap();
-    assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
-    assert!(response.answers.is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn query_validate_false_signed_zone_with_soa() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let (name_server_addr, _name_server_future, _) = setup_authoritative_server(true, true).await;
-    let (mut client, _forwarder_future) = setup_client_forwarder(name_server_addr, None).await;
-    let response = client
-        .query(Name::root(), DNSClass::IN, RecordType::A)
+            let (name_server_addr, _name_server_future, _) =
+                setup_authoritative_server(true, true).await;
+            let (mut client, _forwarder_future) =
+                setup_client_forwarder(name_server_addr, None).await;
+            let response = client
+                .query(Name::root(), DNSClass::IN, RecordType::A)
+                .await
+                .unwrap();
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+            assert!(answered_a_1234(response));
+        })
         .await
-        .unwrap();
-    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
-    assert!(answered_a_1234(response));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn query_validate_false_signed_zone_no_soa() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let (name_server_addr, _name_server_future, _) = setup_authoritative_server(true, false).await;
-    let (mut client, _forwarder_future) = setup_client_forwarder(name_server_addr, None).await;
-    let response = client
-        .query(Name::root(), DNSClass::IN, RecordType::A)
+            let (name_server_addr, _name_server_future, _) =
+                setup_authoritative_server(true, false).await;
+            let (mut client, _forwarder_future) =
+                setup_client_forwarder(name_server_addr, None).await;
+            let response = client
+                .query(Name::root(), DNSClass::IN, RecordType::A)
+                .await
+                .unwrap();
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+            assert!(answered_a_1234(response));
+        })
         .await
-        .unwrap();
-    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
-    assert!(answered_a_1234(response));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn query_validate_false_unsigned_zone_with_soa() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let (name_server_addr, _name_server_future, _) = setup_authoritative_server(false, true).await;
-    let (mut client, _forwarder_future) = setup_client_forwarder(name_server_addr, None).await;
-    let response = client
-        .query(Name::root(), DNSClass::IN, RecordType::A)
+            let (name_server_addr, _name_server_future, _) =
+                setup_authoritative_server(false, true).await;
+            let (mut client, _forwarder_future) =
+                setup_client_forwarder(name_server_addr, None).await;
+            let response = client
+                .query(Name::root(), DNSClass::IN, RecordType::A)
+                .await
+                .unwrap();
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+            assert!(answered_a_1234(response));
+        })
         .await
-        .unwrap();
-    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
-    assert!(answered_a_1234(response));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn query_validate_false_unsigned_zone_no_soa() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let (name_server_addr, _name_server_future, _) = setup_authoritative_server(false, false).await;
-    let (mut client, _forwarder_future) = setup_client_forwarder(name_server_addr, None).await;
-    let response = client
-        .query(Name::root(), DNSClass::IN, RecordType::A)
+            let (name_server_addr, _name_server_future, _) =
+                setup_authoritative_server(false, false).await;
+            let (mut client, _forwarder_future) =
+                setup_client_forwarder(name_server_addr, None).await;
+            let response = client
+                .query(Name::root(), DNSClass::IN, RecordType::A)
+                .await
+                .unwrap();
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+            assert!(answered_a_1234(response));
+        })
         .await
-        .unwrap();
-    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
-    assert!(answered_a_1234(response));
 }
 
 async fn setup_authoritative_server(

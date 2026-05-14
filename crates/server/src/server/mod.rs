@@ -104,7 +104,7 @@ impl<T: RequestHandler> Server<T> {
     /// Register a UDP socket. Should be bound before calling this function.
     pub fn register_socket(&mut self, socket: net::UdpSocket) {
         self.join_set
-            .spawn(handle_udp(socket, self.context.clone()));
+            .spawn_local(handle_udp(socket, self.context.clone()));
     }
 
     /// Register a TcpListener to the Server. This should already be bound to either an IPv6 or an
@@ -126,7 +126,7 @@ impl<T: RequestHandler> Server<T> {
         timeout: Duration,
         response_buffer_size: usize,
     ) {
-        self.join_set.spawn(handle_tcp(
+        self.join_set.spawn_local(handle_tcp(
             listener,
             timeout,
             response_buffer_size,
@@ -157,7 +157,7 @@ impl<T: RequestHandler> Server<T> {
         handshake_timeout: Duration,
         tls_config: Arc<ServerConfig>,
     ) -> io::Result<()> {
-        self.join_set.spawn(handle_tls(
+        self.join_set.spawn_local(handle_tls(
             listener,
             tls_config,
             handshake_timeout,
@@ -219,7 +219,7 @@ impl<T: RequestHandler> Server<T> {
         dns_hostname: Option<String>,
         http_endpoint: String,
     ) -> io::Result<()> {
-        self.join_set.spawn(h2_handler::handle_h2(
+        self.join_set.spawn_local(h2_handler::handle_h2(
             listener,
             handshake_timeout,
             server_cert_resolver,
@@ -259,14 +259,15 @@ impl<T: RequestHandler> Server<T> {
         dns_hostname: Option<String>,
         http_endpoint: String,
     ) -> io::Result<()> {
-        self.join_set.spawn(h2_handler::handle_h2_with_acceptor(
-            listener,
-            handshake_timeout,
-            TlsAcceptor::from(tls_config),
-            dns_hostname,
-            http_endpoint,
-            self.context.clone(),
-        ));
+        self.join_set
+            .spawn_local(h2_handler::handle_h2_with_acceptor(
+                listener,
+                handshake_timeout,
+                TlsAcceptor::from(tls_config),
+                dns_hostname,
+                http_endpoint,
+                self.context.clone(),
+            ));
         Ok(())
     }
 
@@ -294,7 +295,7 @@ impl<T: RequestHandler> Server<T> {
     ) -> io::Result<()> {
         let cx = self.context.clone();
         self.join_set
-            .spawn(quic_handler::handle_quic(socket, server_cert_resolver, cx));
+            .spawn_local(quic_handler::handle_quic(socket, server_cert_resolver, cx));
         Ok(())
     }
 
@@ -326,10 +327,11 @@ impl<T: RequestHandler> Server<T> {
     ) -> Result<(), NetError> {
         let cx = self.context.clone();
 
-        self.join_set.spawn(quic_handler::handle_quic_with_server(
-            QuicServer::with_socket_and_tls_config(socket, tls_config)?,
-            cx,
-        ));
+        self.join_set
+            .spawn_local(quic_handler::handle_quic_with_server(
+                QuicServer::with_socket_and_tls_config(socket, tls_config)?,
+                cx,
+            ));
         Ok(())
     }
 
@@ -355,7 +357,7 @@ impl<T: RequestHandler> Server<T> {
         server_cert_resolver: Arc<dyn ResolvesServerCert>,
         dns_hostname: Option<String>,
     ) -> io::Result<()> {
-        self.join_set.spawn(h3_handler::handle_h3(
+        self.join_set.spawn_local(h3_handler::handle_h3(
             socket,
             server_cert_resolver,
             dns_hostname,
@@ -390,7 +392,7 @@ impl<T: RequestHandler> Server<T> {
         tls_config: Arc<ServerConfig>,
         dns_hostname: Option<String>,
     ) -> Result<(), NetError> {
-        self.join_set.spawn(h3_handler::handle_h3_with_server(
+        self.join_set.spawn_local(h3_handler::handle_h3_with_server(
             H3Server::with_socket_and_tls_config(socket, tls_config)?,
             dns_hostname,
             self.context.clone(),
@@ -483,7 +485,7 @@ async fn handle_udp(
 
         let cx = cx.clone();
         let stream_handle = stream_handle.with_remote_addr(src_addr);
-        inner_join_set.spawn(async move {
+        inner_join_set.spawn_local(async move {
             cx.handle_raw_request(message, Protocol::Udp, stream_handle)
                 .await;
         });
@@ -536,7 +538,7 @@ async fn handle_tcp(
 
         // and spawn to the io_loop
         let cx = cx.clone();
-        inner_join_set.spawn(async move {
+        inner_join_set.spawn_local(async move {
             debug!(%src_addr, "accepted TCP request");
             // take the created stream...
             let (buf_stream, stream_handle) = TcpStream::from_stream_with_buffer_size(
@@ -613,7 +615,7 @@ async fn handle_tls(
         let cx = cx.clone();
         let tls_acceptor = tls_acceptor.clone();
         // kick out to a different task immediately, let them do the TLS handshake
-        inner_join_set.spawn(async move {
+        inner_join_set.spawn_local(async move {
             debug!(%src_addr, "starting TLS request");
 
             // perform the TLS
@@ -908,7 +910,7 @@ pub(super) struct ReportingResponseHandler<R: ResponseHandler> {
     metrics: ResponseHandlerMetrics,
 }
 
-#[async_trait::async_trait]
+#[async_trait::async_trait(?Send)]
 impl<R: ResponseHandler> ResponseHandler for ReportingResponseHandler<R> {
     async fn send_response<'a>(
         &mut self,
@@ -1031,38 +1033,46 @@ mod tests {
     use tokio::net::{TcpListener, UdpSocket};
     use tokio::time::timeout;
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn abort() {
-        subscribe();
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
 
-        let endpoints = Endpoints::new().await;
+                let endpoints = Endpoints::new().await;
 
-        let endpoints2 = endpoints.clone();
-        let (abortable, abort_handle) = future::abortable(async move {
-            let mut server_future = Server::new(Catalog::new());
-            endpoints2.register(&mut server_future).await;
-            server_future.block_until_done().await
-        });
+                let endpoints2 = endpoints.clone();
+                let (abortable, abort_handle) = future::abortable(async move {
+                    let mut server_future = Server::new(Catalog::new());
+                    endpoints2.register(&mut server_future).await;
+                    server_future.block_until_done().await
+                });
 
-        abort_handle.abort();
-        abortable.await.expect_err("expected abort");
+                abort_handle.abort();
+                abortable.await.expect_err("expected abort");
 
-        endpoints.rebind_all().await;
+                endpoints.rebind_all().await;
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn graceful_shutdown() {
-        subscribe();
-        let mut server_future = Server::new(Catalog::new());
-        let endpoints = Endpoints::new().await;
-        endpoints.register(&mut server_future).await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let mut server_future = Server::new(Catalog::new());
+                let endpoints = Endpoints::new().await;
+                endpoints.register(&mut server_future).await;
 
-        timeout(Duration::from_secs(2), server_future.shutdown_gracefully())
+                timeout(Duration::from_secs(2), server_future.shutdown_gracefully())
+                    .await
+                    .expect("timed out waiting for the server to complete")
+                    .expect("error while awaiting tasks");
+
+                endpoints.rebind_all().await;
+            })
             .await
-            .expect("timed out waiting for the server to complete")
-            .expect("error while awaiting tasks");
-
-        endpoints.rebind_all().await;
     }
 
     #[test]
@@ -1231,16 +1241,20 @@ mod tests {
         reap_tasks(&mut joinset);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn task_reap_on_nonempty_joinset() {
-        let mut joinset = JoinSet::new();
-        let t = joinset.spawn(tokio::time::sleep(Duration::from_secs(2)));
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let mut joinset = JoinSet::new();
+                let t = joinset.spawn(tokio::time::sleep(Duration::from_secs(2)));
 
-        // this should return immediately since no task is ready
-        reap_tasks(&mut joinset);
-        t.abort();
+                // this should return immediately since no task is ready
+                reap_tasks(&mut joinset);
+                t.abort();
 
-        // this should also return immediately since the task has been aborted
-        reap_tasks(&mut joinset);
+                // this should also return immediately since the task has been aborted
+                reap_tasks(&mut joinset);
+            })
+            .await
     }
 }

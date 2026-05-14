@@ -82,7 +82,7 @@ pub(super) async fn handle_h3_with_server(
 
         let cx = cx.clone();
         let dns_hostname = dns_hostname.clone();
-        inner_join_set.spawn(async move {
+        inner_join_set.spawn_local(async move {
             debug!("starting h3 stream request from: {src_addr}");
 
             // TODO: need to consider timeout of total connect...
@@ -144,7 +144,7 @@ pub(crate) async fn h3_handler(
         let cx = cx.clone();
         let stream = Arc::new(Mutex::new(stream));
         let responder = H3ResponseHandle(stream.clone());
-        tokio::spawn(async move {
+        tokio::task::spawn_local(async move {
             cx.handle_request(request, src_addr, Protocol::H3, responder)
                 .await
         });
@@ -164,7 +164,7 @@ pub(crate) async fn h3_handler(
 #[derive(Clone)]
 struct H3ResponseHandle(Arc<Mutex<RequestStream<BidiStream<Bytes>, Bytes>>>);
 
-#[async_trait::async_trait]
+#[async_trait::async_trait(?Send)]
 impl ResponseHandler for H3ResponseHandle {
     async fn send_response<'a>(
         &mut self,

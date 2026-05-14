@@ -41,7 +41,7 @@ impl RuntimeProvider for PrintProvider {
         server_addr: SocketAddr,
         bind_addr: Option<SocketAddr>,
         wait_for: Option<Duration>,
-    ) -> Pin<Box<dyn Send + Future<Output = Result<Self::Tcp, io::Error>>>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Self::Tcp, io::Error>>>> {
         Box::pin(async move {
             let socket = match server_addr {
                 SocketAddr::V4(_) => TcpSocket::new_v4(),
@@ -70,7 +70,7 @@ impl RuntimeProvider for PrintProvider {
         &self,
         local_addr: SocketAddr,
         server_addr: SocketAddr,
-    ) -> Pin<Box<dyn Send + Future<Output = Result<Self::Udp, io::Error>>>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Self::Udp, io::Error>>>> {
         // The server_addr parameter is used only when you need to establish a tunnel or something similar.
         // For example, you try to use a http proxy and encapsulate UDP packets inside a TCP stream.
         println!("Create udp local_addr: {local_addr}, server_addr: {server_addr}");
@@ -86,10 +86,11 @@ async fn lookup_test<R: ConnectionProvider>(resolver: Resolver<R>) {
 }
 
 #[cfg(any(feature = "webpki-roots", feature = "rustls-platform-verifier"))]
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() {
     tracing_subscriber::fmt::init();
-    run().await;
+    let local = tokio::task::LocalSet::new();
+    local.run_until(run()).await;
 }
 
 #[cfg(any(feature = "webpki-roots", feature = "rustls-platform-verifier"))]
@@ -123,8 +124,12 @@ fn main() {
 }
 
 #[cfg(any(feature = "webpki-roots", feature = "rustls-platform-verifier"))]
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_custom_provider() {
-    test_support::subscribe();
-    run().await;
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            test_support::subscribe();
+            run().await;
+        })
+        .await
 }

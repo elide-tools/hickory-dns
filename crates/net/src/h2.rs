@@ -216,7 +216,7 @@ impl<P: RuntimeProvider> HttpsClientStreamBuilder<P> {
         name_server: SocketAddr,
         server_name: Arc<str>,
         path: Arc<str>,
-    ) -> impl Future<Output = Result<HttpsClientStream, NetError>> + Send + 'static {
+    ) -> impl Future<Output = Result<HttpsClientStream, NetError>> + 'static {
         connect(
             self.provider.connect_tcp(name_server, self.bind_addr, None),
             self.client_config,
@@ -231,14 +231,14 @@ impl<P: RuntimeProvider> HttpsClientStreamBuilder<P> {
 
 /// Creates a new HttpsStream with existing connection
 pub fn connect(
-    tcp: impl Future<Output = Result<impl DnsTcpStream, io::Error>> + Send + 'static,
+    tcp: impl Future<Output = Result<impl DnsTcpStream, io::Error>> + 'static,
     mut client_config: Arc<ClientConfig>,
     name_server: SocketAddr,
     server_name: Arc<str>,
     query_path: Arc<str>,
     set_headers: Option<Arc<dyn SetHeaders>>,
     connect_timeout: Duration,
-) -> impl Future<Output = Result<HttpsClientStream, NetError>> + Send + 'static {
+) -> impl Future<Output = Result<HttpsClientStream, NetError>> + 'static {
     // ensure the ALPN protocol is set correctly
     if client_config.alpn_protocols.is_empty() {
         let mut client_cfg = (*client_config).clone();
@@ -280,7 +280,7 @@ pub fn connect(
         .map_err(|_| NetError::Timeout)??;
 
         debug!("h2 connection established to: {name_server}");
-        tokio::spawn(async {
+        tokio::task::spawn_local(async {
             if let Err(e) = driver.await {
                 warn!("h2 connection failed: {e}");
             }
@@ -506,217 +506,230 @@ mod tests {
     use crate::xfer::FirstAnswer;
 
     #[cfg(any(feature = "webpki-roots", feature = "rustls-platform-verifier"))]
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_https_google() {
-        subscribe();
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
 
-        let google = SocketAddr::from(([8, 8, 8, 8], 443));
-        let mut request = Message::query();
-        let query = Query::new(Name::from_str("www.example.com.").unwrap(), RecordType::A);
-        request.add_query(query);
-        request.metadata.recursion_desired = true;
-        let mut edns = Edns::new();
-        edns.set_version(0);
-        edns.set_max_payload(1232);
-        request.edns = Some(edns);
+                let google = SocketAddr::from(([8, 8, 8, 8], 443));
+                let mut request = Message::query();
+                let query = Query::new(Name::from_str("www.example.com.").unwrap(), RecordType::A);
+                request.add_query(query);
+                request.metadata.recursion_desired = true;
+                let mut edns = Edns::new();
+                edns.set_version(0);
+                edns.set_max_payload(1232);
+                request.edns = Some(edns);
 
-        let request = DnsRequest::new(request, DnsRequestOptions::default());
+                let request = DnsRequest::new(request, DnsRequestOptions::default());
 
-        let mut client_config = client_config_h2();
-        client_config.key_log = Arc::new(KeyLogFile::new());
+                let mut client_config = client_config_h2();
+                client_config.key_log = Arc::new(KeyLogFile::new());
 
-        let provider = TokioRuntimeProvider::new();
-        let https_builder = HttpsClientStream::builder(Arc::new(client_config), provider);
-        let connect = https_builder.build(google, Arc::from("dns.google"), Arc::from("/dns-query"));
+                let provider = TokioRuntimeProvider::new();
+                let https_builder = HttpsClientStream::builder(Arc::new(client_config), provider);
+                let connect =
+                    https_builder.build(google, Arc::from("dns.google"), Arc::from("/dns-query"));
 
-        let mut https = connect.await.expect("https connect failed");
+                let mut https = connect.await.expect("https connect failed");
 
-        let response = https
-            .send_message(request)
-            .first_answer()
+                let response = https
+                    .send_message(request)
+                    .first_answer()
+                    .await
+                    .expect("send_message failed");
+
+                assert!(
+                    response
+                        .answers
+                        .iter()
+                        .any(|record| matches!(record.data, RData::A(_)))
+                );
+
+                //
+                // assert that the connection works for a second query
+                let mut request = Message::query();
+                let query = Query::new(
+                    Name::from_str("www.example.com.").unwrap(),
+                    RecordType::AAAA,
+                );
+                request.add_query(query);
+                request.metadata.recursion_desired = true;
+                let mut edns = Edns::new();
+                edns.set_version(0);
+                edns.set_max_payload(1232);
+                request.edns = Some(edns);
+
+                let request = DnsRequest::new(request, DnsRequestOptions::default());
+
+                let response = https
+                    .send_message(request.clone())
+                    .first_answer()
+                    .await
+                    .expect("send_message failed");
+
+                assert!(
+                    response
+                        .answers
+                        .iter()
+                        .any(|record| matches!(record.data, RData::AAAA(_)))
+                );
+            })
             .await
-            .expect("send_message failed");
-
-        assert!(
-            response
-                .answers
-                .iter()
-                .any(|record| matches!(record.data, RData::A(_)))
-        );
-
-        //
-        // assert that the connection works for a second query
-        let mut request = Message::query();
-        let query = Query::new(
-            Name::from_str("www.example.com.").unwrap(),
-            RecordType::AAAA,
-        );
-        request.add_query(query);
-        request.metadata.recursion_desired = true;
-        let mut edns = Edns::new();
-        edns.set_version(0);
-        edns.set_max_payload(1232);
-        request.edns = Some(edns);
-
-        let request = DnsRequest::new(request, DnsRequestOptions::default());
-
-        let response = https
-            .send_message(request.clone())
-            .first_answer()
-            .await
-            .expect("send_message failed");
-
-        assert!(
-            response
-                .answers
-                .iter()
-                .any(|record| matches!(record.data, RData::AAAA(_)))
-        );
     }
 
     #[cfg(any(feature = "webpki-roots", feature = "rustls-platform-verifier"))]
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_https_google_with_pure_ip_address_server() {
-        subscribe();
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
 
-        let google = SocketAddr::from(([8, 8, 8, 8], 443));
-        let mut request = Message::query();
-        let query = Query::new(Name::from_str("www.example.com.").unwrap(), RecordType::A);
-        request.add_query(query);
-        request.metadata.recursion_desired = true;
-        let mut edns = Edns::new();
-        edns.set_version(0);
-        edns.set_max_payload(1232);
-        request.edns = Some(edns);
+                let google = SocketAddr::from(([8, 8, 8, 8], 443));
+                let mut request = Message::query();
+                let query = Query::new(Name::from_str("www.example.com.").unwrap(), RecordType::A);
+                request.add_query(query);
+                request.metadata.recursion_desired = true;
+                let mut edns = Edns::new();
+                edns.set_version(0);
+                edns.set_max_payload(1232);
+                request.edns = Some(edns);
 
-        let request = DnsRequest::new(request, DnsRequestOptions::default());
+                let request = DnsRequest::new(request, DnsRequestOptions::default());
 
-        let mut client_config = client_config_h2();
-        client_config.key_log = Arc::new(KeyLogFile::new());
+                let mut client_config = client_config_h2();
+                client_config.key_log = Arc::new(KeyLogFile::new());
 
-        let provider = TokioRuntimeProvider::new();
-        let https_builder = HttpsClientStream::builder(Arc::new(client_config), provider);
-        let connect = https_builder.build(
-            google,
-            Arc::from(google.ip().to_string()),
-            Arc::from("/dns-query"),
-        );
+                let provider = TokioRuntimeProvider::new();
+                let https_builder = HttpsClientStream::builder(Arc::new(client_config), provider);
+                let connect = https_builder.build(
+                    google,
+                    Arc::from(google.ip().to_string()),
+                    Arc::from("/dns-query"),
+                );
 
-        let mut https = connect.await.expect("https connect failed");
+                let mut https = connect.await.expect("https connect failed");
 
-        let response = https
-            .send_message(request)
-            .first_answer()
+                let response = https
+                    .send_message(request)
+                    .first_answer()
+                    .await
+                    .expect("send_message failed");
+
+                assert!(
+                    response
+                        .answers
+                        .iter()
+                        .any(|record| matches!(record.data, RData::A(_)))
+                );
+
+                //
+                // assert that the connection works for a second query
+                let mut request = Message::query();
+                let query = Query::new(
+                    Name::from_str("www.example.com.").unwrap(),
+                    RecordType::AAAA,
+                );
+                request.add_query(query);
+                request.metadata.recursion_desired = true;
+                let mut edns = Edns::new();
+                edns.set_version(0);
+                edns.set_max_payload(1232);
+                request.edns = Some(edns);
+
+                let request = DnsRequest::new(request, DnsRequestOptions::default());
+
+                let response = https
+                    .send_message(request.clone())
+                    .first_answer()
+                    .await
+                    .expect("send_message failed");
+
+                assert!(
+                    response
+                        .answers
+                        .iter()
+                        .any(|record| matches!(record.data, RData::AAAA(_)))
+                );
+            })
             .await
-            .expect("send_message failed");
-
-        assert!(
-            response
-                .answers
-                .iter()
-                .any(|record| matches!(record.data, RData::A(_)))
-        );
-
-        //
-        // assert that the connection works for a second query
-        let mut request = Message::query();
-        let query = Query::new(
-            Name::from_str("www.example.com.").unwrap(),
-            RecordType::AAAA,
-        );
-        request.add_query(query);
-        request.metadata.recursion_desired = true;
-        let mut edns = Edns::new();
-        edns.set_version(0);
-        edns.set_max_payload(1232);
-        request.edns = Some(edns);
-
-        let request = DnsRequest::new(request, DnsRequestOptions::default());
-
-        let response = https
-            .send_message(request.clone())
-            .first_answer()
-            .await
-            .expect("send_message failed");
-
-        assert!(
-            response
-                .answers
-                .iter()
-                .any(|record| matches!(record.data, RData::AAAA(_)))
-        );
     }
 
     #[cfg(any(feature = "webpki-roots", feature = "rustls-platform-verifier"))]
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     #[ignore = "cloudflare has been unreliable as a public test service"]
     async fn test_https_cloudflare() {
-        subscribe();
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
 
-        let cloudflare = SocketAddr::from(([1, 1, 1, 1], 443));
-        let mut request = Message::query();
-        let query = Query::new(Name::from_str("www.example.com.").unwrap(), RecordType::A);
-        request.add_query(query);
-        request.metadata.recursion_desired = true;
-        let mut edns = Edns::new();
-        edns.set_version(0);
-        edns.set_max_payload(1232);
-        request.edns = Some(edns);
+                let cloudflare = SocketAddr::from(([1, 1, 1, 1], 443));
+                let mut request = Message::query();
+                let query = Query::new(Name::from_str("www.example.com.").unwrap(), RecordType::A);
+                request.add_query(query);
+                request.metadata.recursion_desired = true;
+                let mut edns = Edns::new();
+                edns.set_version(0);
+                edns.set_max_payload(1232);
+                request.edns = Some(edns);
 
-        let request = DnsRequest::new(request, DnsRequestOptions::default());
+                let request = DnsRequest::new(request, DnsRequestOptions::default());
 
-        let client_config = client_config_h2();
-        let provider = TokioRuntimeProvider::new();
-        let https_builder = HttpsClientStream::builder(Arc::new(client_config), provider);
-        let connect = https_builder.build(
-            cloudflare,
-            Arc::from("cloudflare-dns.com"),
-            Arc::from("/dns-query"),
-        );
+                let client_config = client_config_h2();
+                let provider = TokioRuntimeProvider::new();
+                let https_builder = HttpsClientStream::builder(Arc::new(client_config), provider);
+                let connect = https_builder.build(
+                    cloudflare,
+                    Arc::from("cloudflare-dns.com"),
+                    Arc::from("/dns-query"),
+                );
 
-        let mut https = connect.await.expect("https connect failed");
+                let mut https = connect.await.expect("https connect failed");
 
-        let response = https
-            .send_message(request)
-            .first_answer()
+                let response = https
+                    .send_message(request)
+                    .first_answer()
+                    .await
+                    .expect("send_message failed");
+
+                assert!(
+                    response
+                        .answers
+                        .iter()
+                        .any(|record| matches!(record.data, RData::A(_)))
+                );
+
+                //
+                // assert that the connection works for a second query
+                let mut request = Message::query();
+                let query = Query::new(
+                    Name::from_str("www.example.com.").unwrap(),
+                    RecordType::AAAA,
+                );
+                request.add_query(query);
+                request.metadata.recursion_desired = true;
+                let mut edns = Edns::new();
+                edns.set_version(0);
+                edns.set_max_payload(1232);
+                request.edns = Some(edns);
+
+                let request = DnsRequest::new(request, DnsRequestOptions::default());
+
+                let response = https
+                    .send_message(request)
+                    .first_answer()
+                    .await
+                    .expect("send_message failed");
+
+                assert!(
+                    response
+                        .answers
+                        .iter()
+                        .any(|record| matches!(record.data, RData::AAAA(_)))
+                );
+            })
             .await
-            .expect("send_message failed");
-
-        assert!(
-            response
-                .answers
-                .iter()
-                .any(|record| matches!(record.data, RData::A(_)))
-        );
-
-        //
-        // assert that the connection works for a second query
-        let mut request = Message::query();
-        let query = Query::new(
-            Name::from_str("www.example.com.").unwrap(),
-            RecordType::AAAA,
-        );
-        request.add_query(query);
-        request.metadata.recursion_desired = true;
-        let mut edns = Edns::new();
-        edns.set_version(0);
-        edns.set_max_payload(1232);
-        request.edns = Some(edns);
-
-        let request = DnsRequest::new(request, DnsRequestOptions::default());
-
-        let response = https
-            .send_message(request)
-            .first_answer()
-            .await
-            .expect("send_message failed");
-
-        assert!(
-            response
-                .answers
-                .iter()
-                .any(|record| matches!(record.data, RData::AAAA(_)))
-        );
     }
 
     fn client_config_h2() -> ClientConfig {
@@ -725,33 +738,37 @@ mod tests {
         config
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_from_post() {
-        subscribe();
-        let message = Message::query();
-        let msg_bytes = message.to_vec().unwrap();
-        let len = msg_bytes.len();
-        let stream = TestBytesStream(vec![Ok(Bytes::from(msg_bytes))]);
-        let cx = RequestContext {
-            version: Version::Http2,
-            server_name: Arc::from("ns.example.com"),
-            query_path: Arc::from("/dns-query"),
-            set_headers: None,
-        };
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let message = Message::query();
+                let msg_bytes = message.to_vec().unwrap();
+                let len = msg_bytes.len();
+                let stream = TestBytesStream(vec![Ok(Bytes::from(msg_bytes))]);
+                let cx = RequestContext {
+                    version: Version::Http2,
+                    server_name: Arc::from("ns.example.com"),
+                    query_path: Arc::from("/dns-query"),
+                    set_headers: None,
+                };
 
-        let request = cx.build(len).unwrap();
-        let request = request.map(|()| stream);
+                let request = cx.build(len).unwrap();
+                let request = request.map(|()| stream);
 
-        let bytes = message_from(
-            Some(Arc::from("ns.example.com")),
-            "/dns-query".into(),
-            request,
-        )
-        .await
-        .unwrap();
+                let bytes = message_from(
+                    Some(Arc::from("ns.example.com")),
+                    "/dns-query".into(),
+                    request,
+                )
+                .await
+                .unwrap();
 
-        let msg_from_post = Message::from_vec(bytes.as_ref()).expect("bytes failed");
-        assert_eq!(message, msg_from_post);
+                let msg_from_post = Message::from_vec(bytes.as_ref()).expect("bytes failed");
+                assert_eq!(message, msg_from_post);
+            })
+            .await
     }
 
     #[derive(Debug)]

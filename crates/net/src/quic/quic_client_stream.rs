@@ -232,7 +232,7 @@ impl QuicClientStreamBuilder {
         self,
         name_server: SocketAddr,
         server_name: Arc<str>,
-    ) -> impl Future<Output = Result<QuicClientStream, NetError>> + Send + 'static {
+    ) -> impl Future<Output = Result<QuicClientStream, NetError>> + 'static {
         self.connect(name_server, server_name)
     }
 
@@ -258,7 +258,7 @@ impl QuicClientStreamBuilder {
         socket: Arc<dyn quinn::AsyncUdpSocket>,
         name_server: SocketAddr,
         server_name: Arc<str>,
-    ) -> impl Future<Output = Result<QuicClientStream, NetError>> + Send + 'static {
+    ) -> impl Future<Output = Result<QuicClientStream, NetError>> + 'static {
         self.connect_with_future(socket, name_server, server_name)
     }
 

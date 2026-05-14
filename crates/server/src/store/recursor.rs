@@ -84,7 +84,7 @@ impl<P: RuntimeProvider> RecursiveZoneHandler<P> {
     }
 }
 
-#[async_trait::async_trait]
+#[async_trait::async_trait(?Send)]
 impl<P: RuntimeProvider> ZoneHandler for RecursiveZoneHandler<P> {
     /// Always External
     fn zone_type(&self) -> ZoneType {

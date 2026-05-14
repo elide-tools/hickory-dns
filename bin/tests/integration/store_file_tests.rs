@@ -74,42 +74,46 @@ fn test_implicit_in_class() {
     assert!(handler.is_ok());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_ttl_wildcard() {
-    subscribe();
-    let config = FileConfig {
-        zone_path: PathBuf::from("../tests/test-data/test_configs/default/test.local.zone"),
-    };
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            let config = FileConfig {
+                zone_path: PathBuf::from("../tests/test-data/test_configs/default/test.local.zone"),
+            };
 
-    let zone_name = LowerName::from_str("test.local.").unwrap();
-    let mut handler = FileZoneHandler::try_from_config(
-        Name::from(zone_name.clone()),
-        ZoneType::Primary,
-        AxfrPolicy::Deny,
-        None,
-        &config,
-        #[cfg(feature = "__dnssec")]
-        Some(NxProofKind::Nsec),
-    )
-    .unwrap();
+            let zone_name = LowerName::from_str("test.local.").unwrap();
+            let mut handler = FileZoneHandler::try_from_config(
+                Name::from(zone_name.clone()),
+                ZoneType::Primary,
+                AxfrPolicy::Deny,
+                None,
+                &config,
+                #[cfg(feature = "__dnssec")]
+                Some(NxProofKind::Nsec),
+            )
+            .unwrap();
 
-    // This one pass.
-    let rrkey = RrKey {
-        record_type: RecordType::A,
-        name: LowerName::from(Name::from_ascii("simple.test.local.").unwrap()),
-    };
-    assert_eq!(handler.records_get_mut().get(&rrkey).unwrap().ttl(), 120);
-    // // This one related to a wildcard don't pass around $TTL
-    let name = LowerName::from(Name::from_ascii("x.wc.test.local.").unwrap());
-    let rr = handler
-        .lookup(&name, RecordType::A, None, LookupOptions::default())
+            // This one pass.
+            let rrkey = RrKey {
+                record_type: RecordType::A,
+                name: LowerName::from(Name::from_ascii("simple.test.local.").unwrap()),
+            };
+            assert_eq!(handler.records_get_mut().get(&rrkey).unwrap().ttl(), 120);
+            // // This one related to a wildcard don't pass around $TTL
+            let name = LowerName::from(Name::from_ascii("x.wc.test.local.").unwrap());
+            let rr = handler
+                .lookup(&name, RecordType::A, None, LookupOptions::default())
+                .await
+                .unwrap();
+            let data = rr
+                .into_iter()
+                .next()
+                .expect("A record not found in zone handler");
+
+            assert_eq!(data.record_type(), RecordType::A);
+            assert_eq!(data.ttl, 120);
+        })
         .await
-        .unwrap();
-    let data = rr
-        .into_iter()
-        .next()
-        .expect("A record not found in zone handler");
-
-    assert_eq!(data.record_type(), RecordType::A);
-    assert_eq!(data.ttl, 120);
 }

@@ -10,29 +10,33 @@ use hickory_server::{
 };
 use test_support::subscribe;
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_lookup() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let forwarder = ForwardZoneHandler::builder(TokioRuntimeProvider::default())
-        .unwrap()
-        .build()
-        .expect("failed to create forwarder");
+            let forwarder = ForwardZoneHandler::builder(TokioRuntimeProvider::default())
+                .unwrap()
+                .build()
+                .expect("failed to create forwarder");
 
-    let lookup = forwarder
-        .lookup(
-            &Name::from_str("www.example.com.").unwrap().into(),
-            RecordType::A,
-            None,
-            LookupOptions::default(),
-        )
+            let lookup = forwarder
+                .lookup(
+                    &Name::from_str("www.example.com.").unwrap().into(),
+                    RecordType::A,
+                    None,
+                    LookupOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            assert!(
+                lookup
+                    .iter()
+                    .any(|record| matches!(record.data, RData::A(_))),
+                "no addresses returned!"
+            );
+        })
         .await
-        .unwrap();
-
-    assert!(
-        lookup
-            .iter()
-            .any(|record| matches!(record.data, RData::A(_))),
-        "no addresses returned!"
-    );
 }

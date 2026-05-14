@@ -16,7 +16,7 @@ use std::io;
 
 use futures_channel::mpsc;
 use futures_channel::oneshot;
-use futures_util::future::BoxFuture;
+use futures_util::future::LocalBoxFuture;
 use futures_util::ready;
 use futures_util::stream::{Fuse, Peekable};
 use futures_util::stream::{Stream, StreamExt};
@@ -119,7 +119,7 @@ impl From<NetError> for DnsResponseStream {
 
 impl<F> From<Pin<Box<F>>> for DnsResponseStream
 where
-    F: Future<Output = Result<DnsResponse, NetError>> + Send + 'static,
+    F: Future<Output = Result<DnsResponse, NetError>> + 'static,
 {
     fn from(f: Pin<Box<F>>) -> Self {
         Self::new(DnsResponseStreamInner::Boxed(f))
@@ -130,10 +130,10 @@ enum DnsResponseStreamInner {
     Timeout(TimeoutFuture),
     Receiver(mpsc::Receiver<Result<DnsResponse, NetError>>),
     Error(Option<NetError>),
-    Boxed(BoxFuture<'static, Result<DnsResponse, NetError>>),
+    Boxed(LocalBoxFuture<'static, Result<DnsResponse, NetError>>),
 }
 
-type TimeoutFuture = BoxFuture<'static, Result<Result<DnsResponse, NetError>, io::Error>>;
+type TimeoutFuture = LocalBoxFuture<'static, Result<Result<DnsResponse, NetError>, io::Error>>;
 
 /// Ignores the result of a send operation and logs and ignores errors
 fn ignore_send<M, T>(result: Result<M, mpsc::TrySendError<T>>) {
@@ -149,7 +149,7 @@ fn ignore_send<M, T>(result: Result<M, mpsc::TrySendError<T>>) {
 
 /// A non-multiplexed stream of Serialized DNS messages
 pub trait DnsClientStream:
-    Stream<Item = Result<SerialMessage, NetError>> + Unpin + Send + 'static
+    Stream<Item = Result<SerialMessage, NetError>> + Unpin + 'static
 {
     /// Time implementation for this impl
     type Time: Time;
@@ -228,7 +228,7 @@ impl DnsStreamHandle for BufDnsStreamHandle {
 /// The underlying Stream implementation should yield `Some(())` whenever it is ready to send a message,
 ///   NotReady, if it is not ready to send a message, and `Err` or `None` in the case that the stream is
 ///   done, and should be shutdown.
-pub trait DnsRequestSender: Stream<Item = Result<(), NetError>> + Send + Unpin + 'static {
+pub trait DnsRequestSender: Stream<Item = Result<(), NetError>> + Unpin + 'static {
     /// Send a message, and return a stream of response
     ///
     /// # Return

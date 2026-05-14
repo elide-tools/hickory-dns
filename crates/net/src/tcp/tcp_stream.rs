@@ -155,12 +155,12 @@ impl<S: DnsTcpStream> TcpStream<S> {
     /// * `future` - underlying stream future which this tcp stream relies on
     /// * `name_server` - the IP and Port of the DNS server to connect to
     /// * `timeout` - connection timeout
-    pub fn with_future<F: Future<Output = Result<S, io::Error>> + Send + 'static>(
+    pub fn with_future<F: Future<Output = Result<S, io::Error>> + 'static>(
         future: F,
         name_server: SocketAddr,
         timeout: Duration,
     ) -> (
-        impl Future<Output = Result<Self, io::Error>> + Send,
+        impl Future<Output = Result<Self, io::Error>>,
         BufDnsStreamHandle,
     ) {
         let (message_sender, outbound_messages) = BufDnsStreamHandle::new(name_server);
@@ -169,7 +169,7 @@ impl<S: DnsTcpStream> TcpStream<S> {
         (stream_fut, message_sender)
     }
 
-    async fn connect_with_future<F: Future<Output = Result<S, io::Error>> + Send + 'static>(
+    async fn connect_with_future<F: Future<Output = Result<S, io::Error>> + 'static>(
         future: F,
         name_server: SocketAddr,
         timeout: Duration,
@@ -403,19 +403,27 @@ mod tests {
     use crate::runtime::TokioRuntimeProvider;
     use crate::tcp::tests::tcp_stream_test;
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_tcp_stream_ipv4() {
-        subscribe();
-        tcp_stream_test(IpAddr::V4(Ipv4Addr::LOCALHOST), TokioRuntimeProvider::new()).await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                tcp_stream_test(IpAddr::V4(Ipv4Addr::LOCALHOST), TokioRuntimeProvider::new()).await;
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_tcp_stream_ipv6() {
-        subscribe();
-        tcp_stream_test(
-            IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)),
-            TokioRuntimeProvider::new(),
-        )
-        .await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                tcp_stream_test(
+                    IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)),
+                    TokioRuntimeProvider::new(),
+                )
+                .await;
+            })
+            .await
     }
 }

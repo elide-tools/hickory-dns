@@ -346,7 +346,7 @@ impl H3ClientStreamBuilder {
         name_server: SocketAddr,
         server_name: Arc<str>,
         path: Arc<str>,
-    ) -> impl Future<Output = Result<H3ClientStream, NetError>> + Send + 'static {
+    ) -> impl Future<Output = Result<H3ClientStream, NetError>> + 'static {
         self.connect(name_server, server_name, path)
     }
 
@@ -374,7 +374,7 @@ impl H3ClientStreamBuilder {
         name_server: SocketAddr,
         server_name: Arc<str>,
         path: Arc<str>,
-    ) -> impl Future<Output = Result<H3ClientStream, NetError>> + Send + 'static {
+    ) -> impl Future<Output = Result<H3ClientStream, NetError>> + 'static {
         self.connect_with_future(socket, name_server, server_name, path)
     }
 
@@ -459,7 +459,7 @@ impl H3ClientStreamBuilder {
 
         // TODO: hand this back for others to run rather than spawning here?
         debug!("h3 connection is ready: {}", name_server);
-        tokio::spawn(async move {
+        tokio::task::spawn_local(async move {
             tokio::select! {
                 error = poll_fn(|cx| driver.poll_close(cx)) => {
                     // `poll_close()` strangely unconditionally returns a `ConnectionError`
@@ -506,267 +506,283 @@ mod tests {
     use crate::proto::rr::{Name, RData, RecordType};
     use crate::xfer::FirstAnswer;
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_h3_google() {
-        subscribe();
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
 
-        let google = SocketAddr::from(([8, 8, 8, 8], 443));
-        let mut request = Message::query();
-        let query = Query::new(Name::from_str("www.example.com.").unwrap(), RecordType::A);
-        request.add_query(query);
-        request.metadata.recursion_desired = true;
-        let mut edns = Edns::new();
-        edns.set_version(0);
-        edns.set_max_payload(1232);
-        request.edns = Some(edns);
+                let google = SocketAddr::from(([8, 8, 8, 8], 443));
+                let mut request = Message::query();
+                let query = Query::new(Name::from_str("www.example.com.").unwrap(), RecordType::A);
+                request.add_query(query);
+                request.metadata.recursion_desired = true;
+                let mut edns = Edns::new();
+                edns.set_version(0);
+                edns.set_max_payload(1232);
+                request.edns = Some(edns);
 
-        let request = DnsRequest::new(request, DnsRequestOptions::default());
+                let request = DnsRequest::new(request, DnsRequestOptions::default());
 
-        let mut client_config = client_config().unwrap();
-        client_config.key_log = Arc::new(KeyLogFile::new());
+                let mut client_config = client_config().unwrap();
+                client_config.key_log = Arc::new(KeyLogFile::new());
 
-        let mut h3 = H3ClientStream::builder()
-            .crypto_config(client_config)
-            .build(google, Arc::from("dns.google"), Arc::from("/dns-query"))
-            .await
-            .expect("h3 connect failed");
+                let mut h3 = H3ClientStream::builder()
+                    .crypto_config(client_config)
+                    .build(google, Arc::from("dns.google"), Arc::from("/dns-query"))
+                    .await
+                    .expect("h3 connect failed");
 
-        let response = h3
-            .send_message(request)
-            .first_answer()
-            .await
-            .expect("send_message failed");
-
-        assert!(
-            response
-                .answers
-                .iter()
-                .any(|record| matches!(record.data, RData::A(_)))
-        );
-
-        //
-        // assert that the connection works for a second query
-        let mut request = Message::query();
-        let query = Query::new(
-            Name::from_str("www.example.com.").unwrap(),
-            RecordType::AAAA,
-        );
-        request.add_query(query);
-        request.metadata.recursion_desired = true;
-        let mut edns = Edns::new();
-        edns.set_version(0);
-        edns.set_max_payload(1232);
-        request.edns = Some(edns);
-
-        let request = DnsRequest::new(request, DnsRequestOptions::default());
-
-        let response = h3
-            .send_message(request.clone())
-            .first_answer()
-            .await
-            .expect("send_message failed");
-
-        assert!(
-            response
-                .answers
-                .iter()
-                .any(|record| matches!(record.data, RData::AAAA(_)))
-        );
-    }
-
-    #[tokio::test]
-    async fn test_h3_google_with_pure_ip_address_server() {
-        subscribe();
-
-        let google = SocketAddr::from(([8, 8, 8, 8], 443));
-        let mut request = Message::query();
-        let query = Query::new(Name::from_str("www.example.com.").unwrap(), RecordType::A);
-        request.add_query(query);
-        request.metadata.recursion_desired = true;
-        let mut edns = Edns::new();
-        edns.set_version(0);
-        edns.set_max_payload(1232);
-        request.edns = Some(edns);
-
-        let request = DnsRequest::new(request, DnsRequestOptions::default());
-
-        let mut client_config = client_config().unwrap();
-        client_config.key_log = Arc::new(KeyLogFile::new());
-
-        let mut h3 = H3ClientStream::builder()
-            .crypto_config(client_config)
-            .build(
-                google,
-                Arc::from(google.ip().to_string()),
-                Arc::from("/dns-query"),
-            )
-            .await
-            .expect("h3 connect failed");
-
-        let response = h3
-            .send_message(request)
-            .first_answer()
-            .await
-            .expect("send_message failed");
-
-        assert!(
-            response
-                .answers
-                .iter()
-                .any(|record| matches!(record.data, RData::A(_)))
-        );
-
-        //
-        // assert that the connection works for a second query
-        let mut request = Message::query();
-        let query = Query::new(
-            Name::from_str("www.example.com.").unwrap(),
-            RecordType::AAAA,
-        );
-        request.add_query(query);
-        request.metadata.recursion_desired = true;
-        let mut edns = Edns::new();
-        edns.set_version(0);
-        edns.set_max_payload(1232);
-        request.edns = Some(edns);
-
-        let request = DnsRequest::new(request, DnsRequestOptions::default());
-
-        let response = h3
-            .send_message(request.clone())
-            .first_answer()
-            .await
-            .expect("send_message failed");
-
-        assert!(
-            response
-                .answers
-                .iter()
-                .any(|record| matches!(record.data, RData::AAAA(_)))
-        );
-    }
-
-    #[tokio::test]
-    async fn test_h3_cloudflare() {
-        subscribe();
-
-        let cloudflare = SocketAddr::from(([1, 1, 1, 1], 443));
-        let mut request = Message::query();
-        let query = Query::new(Name::from_str("www.example.com.").unwrap(), RecordType::A);
-        request.add_query(query);
-        request.metadata.recursion_desired = true;
-        let mut edns = Edns::new();
-        edns.set_version(0);
-        edns.set_max_payload(1232);
-        request.edns = Some(edns);
-
-        let request = DnsRequest::new(request, DnsRequestOptions::default());
-
-        let mut client_config = client_config().unwrap();
-        client_config.key_log = Arc::new(KeyLogFile::new());
-
-        let mut h3 = H3ClientStream::builder()
-            .crypto_config(client_config)
-            // Currently CF is using a broken GREASE implementation, see <https://github.com/hyperium/h3/issues/206>.
-            .disable_grease(true)
-            .build(
-                cloudflare,
-                Arc::from("cloudflare-dns.com"),
-                Arc::from("/dns-query"),
-            )
-            .await
-            .expect("h3 connect failed");
-
-        let response = h3
-            .send_message(request)
-            .first_answer()
-            .await
-            .expect("send_message failed");
-
-        assert!(
-            response
-                .answers
-                .iter()
-                .any(|record| matches!(record.data, RData::A(_)))
-        );
-
-        //
-        // assert that the connection works for a second query
-        let mut request = Message::query();
-        let query = Query::new(
-            Name::from_str("www.example.com.").unwrap(),
-            RecordType::AAAA,
-        );
-        request.add_query(query);
-        request.metadata.recursion_desired = true;
-        let mut edns = Edns::new();
-        edns.set_version(0);
-        edns.set_max_payload(1232);
-        request.edns = Some(edns);
-
-        let request = DnsRequest::new(request, DnsRequestOptions::default());
-
-        let response = h3
-            .send_message(request)
-            .first_answer()
-            .await
-            .expect("send_message failed");
-
-        assert!(
-            response
-                .answers
-                .iter()
-                .any(|record| matches!(record.data, RData::AAAA(_)))
-        );
-    }
-
-    #[tokio::test]
-    #[allow(clippy::print_stdout)]
-    async fn test_h3_client_stream_clonable() {
-        subscribe();
-
-        // use google
-        let google = SocketAddr::from(([8, 8, 8, 8], 443));
-
-        let mut client_config = client_config().unwrap();
-        client_config.key_log = Arc::new(KeyLogFile::new());
-
-        let h3 = H3ClientStream::builder()
-            .crypto_config(client_config)
-            .build(google, Arc::from("dns.google"), Arc::from("/dns-query"))
-            .await
-            .expect("h3 connect failed");
-
-        // prepare request
-        let mut request = Message::query();
-        let query = Query::new(
-            Name::from_str("www.example.com.").unwrap(),
-            RecordType::AAAA,
-        );
-        request.add_query(query);
-        let request = DnsRequest::new(request, DnsRequestOptions::default());
-
-        let mut join_set = JoinSet::new();
-
-        for i in 0..50 {
-            let mut h3 = h3.clone();
-            let request = request.clone();
-
-            join_set.spawn(async move {
-                let start = std::time::Instant::now();
-                h3.send_message(request)
+                let response = h3
+                    .send_message(request)
                     .first_answer()
                     .await
                     .expect("send_message failed");
-                println!("request[{i}] completed: {:?}", start.elapsed());
-            });
-        }
 
-        let total = join_set.len();
-        let mut idx = 0usize;
-        while join_set.join_next().await.is_some() {
-            println!("join_set completed {idx}/{total}");
-            idx += 1;
-        }
+                assert!(
+                    response
+                        .answers
+                        .iter()
+                        .any(|record| matches!(record.data, RData::A(_)))
+                );
+
+                //
+                // assert that the connection works for a second query
+                let mut request = Message::query();
+                let query = Query::new(
+                    Name::from_str("www.example.com.").unwrap(),
+                    RecordType::AAAA,
+                );
+                request.add_query(query);
+                request.metadata.recursion_desired = true;
+                let mut edns = Edns::new();
+                edns.set_version(0);
+                edns.set_max_payload(1232);
+                request.edns = Some(edns);
+
+                let request = DnsRequest::new(request, DnsRequestOptions::default());
+
+                let response = h3
+                    .send_message(request.clone())
+                    .first_answer()
+                    .await
+                    .expect("send_message failed");
+
+                assert!(
+                    response
+                        .answers
+                        .iter()
+                        .any(|record| matches!(record.data, RData::AAAA(_)))
+                );
+            })
+            .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_h3_google_with_pure_ip_address_server() {
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+
+                let google = SocketAddr::from(([8, 8, 8, 8], 443));
+                let mut request = Message::query();
+                let query = Query::new(Name::from_str("www.example.com.").unwrap(), RecordType::A);
+                request.add_query(query);
+                request.metadata.recursion_desired = true;
+                let mut edns = Edns::new();
+                edns.set_version(0);
+                edns.set_max_payload(1232);
+                request.edns = Some(edns);
+
+                let request = DnsRequest::new(request, DnsRequestOptions::default());
+
+                let mut client_config = client_config().unwrap();
+                client_config.key_log = Arc::new(KeyLogFile::new());
+
+                let mut h3 = H3ClientStream::builder()
+                    .crypto_config(client_config)
+                    .build(
+                        google,
+                        Arc::from(google.ip().to_string()),
+                        Arc::from("/dns-query"),
+                    )
+                    .await
+                    .expect("h3 connect failed");
+
+                let response = h3
+                    .send_message(request)
+                    .first_answer()
+                    .await
+                    .expect("send_message failed");
+
+                assert!(
+                    response
+                        .answers
+                        .iter()
+                        .any(|record| matches!(record.data, RData::A(_)))
+                );
+
+                //
+                // assert that the connection works for a second query
+                let mut request = Message::query();
+                let query = Query::new(
+                    Name::from_str("www.example.com.").unwrap(),
+                    RecordType::AAAA,
+                );
+                request.add_query(query);
+                request.metadata.recursion_desired = true;
+                let mut edns = Edns::new();
+                edns.set_version(0);
+                edns.set_max_payload(1232);
+                request.edns = Some(edns);
+
+                let request = DnsRequest::new(request, DnsRequestOptions::default());
+
+                let response = h3
+                    .send_message(request.clone())
+                    .first_answer()
+                    .await
+                    .expect("send_message failed");
+
+                assert!(
+                    response
+                        .answers
+                        .iter()
+                        .any(|record| matches!(record.data, RData::AAAA(_)))
+                );
+            })
+            .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_h3_cloudflare() {
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+
+                let cloudflare = SocketAddr::from(([1, 1, 1, 1], 443));
+                let mut request = Message::query();
+                let query = Query::new(Name::from_str("www.example.com.").unwrap(), RecordType::A);
+                request.add_query(query);
+                request.metadata.recursion_desired = true;
+                let mut edns = Edns::new();
+                edns.set_version(0);
+                edns.set_max_payload(1232);
+                request.edns = Some(edns);
+
+                let request = DnsRequest::new(request, DnsRequestOptions::default());
+
+                let mut client_config = client_config().unwrap();
+                client_config.key_log = Arc::new(KeyLogFile::new());
+
+                let mut h3 = H3ClientStream::builder()
+                    .crypto_config(client_config)
+                    // Currently CF is using a broken GREASE implementation, see <https://github.com/hyperium/h3/issues/206>.
+                    .disable_grease(true)
+                    .build(
+                        cloudflare,
+                        Arc::from("cloudflare-dns.com"),
+                        Arc::from("/dns-query"),
+                    )
+                    .await
+                    .expect("h3 connect failed");
+
+                let response = h3
+                    .send_message(request)
+                    .first_answer()
+                    .await
+                    .expect("send_message failed");
+
+                assert!(
+                    response
+                        .answers
+                        .iter()
+                        .any(|record| matches!(record.data, RData::A(_)))
+                );
+
+                //
+                // assert that the connection works for a second query
+                let mut request = Message::query();
+                let query = Query::new(
+                    Name::from_str("www.example.com.").unwrap(),
+                    RecordType::AAAA,
+                );
+                request.add_query(query);
+                request.metadata.recursion_desired = true;
+                let mut edns = Edns::new();
+                edns.set_version(0);
+                edns.set_max_payload(1232);
+                request.edns = Some(edns);
+
+                let request = DnsRequest::new(request, DnsRequestOptions::default());
+
+                let response = h3
+                    .send_message(request)
+                    .first_answer()
+                    .await
+                    .expect("send_message failed");
+
+                assert!(
+                    response
+                        .answers
+                        .iter()
+                        .any(|record| matches!(record.data, RData::AAAA(_)))
+                );
+            })
+            .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::print_stdout)]
+    async fn test_h3_client_stream_clonable() {
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+
+                // use google
+                let google = SocketAddr::from(([8, 8, 8, 8], 443));
+
+                let mut client_config = client_config().unwrap();
+                client_config.key_log = Arc::new(KeyLogFile::new());
+
+                let h3 = H3ClientStream::builder()
+                    .crypto_config(client_config)
+                    .build(google, Arc::from("dns.google"), Arc::from("/dns-query"))
+                    .await
+                    .expect("h3 connect failed");
+
+                // prepare request
+                let mut request = Message::query();
+                let query = Query::new(
+                    Name::from_str("www.example.com.").unwrap(),
+                    RecordType::AAAA,
+                );
+                request.add_query(query);
+                let request = DnsRequest::new(request, DnsRequestOptions::default());
+
+                let mut join_set = JoinSet::new();
+
+                for i in 0..50 {
+                    let mut h3 = h3.clone();
+                    let request = request.clone();
+
+                    join_set.spawn_local(async move {
+                        let start = std::time::Instant::now();
+                        h3.send_message(request)
+                            .first_answer()
+                            .await
+                            .expect("send_message failed");
+                        println!("request[{i}] completed: {:?}", start.elapsed());
+                    });
+                }
+
+                let total = join_set.len();
+                let mut idx = 0usize;
+                while join_set.join_next().await.is_some() {
+                    println!("join_set completed {idx}/{total}");
+                    idx += 1;
+                }
+            })
+            .await
     }
 }

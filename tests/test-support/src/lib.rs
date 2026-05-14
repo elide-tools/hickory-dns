@@ -305,7 +305,7 @@ impl RuntimeProvider for MockProvider {
         server_addr: SocketAddr,
         _bind_addr: Option<SocketAddr>,
         _timeout: Option<Duration>,
-    ) -> Pin<Box<dyn Future<Output = Result<Self::Tcp, io::Error>> + Send>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Self::Tcp, io::Error>>>> {
         self.new_connection_calls
             .lock()
             .unwrap()
@@ -321,7 +321,7 @@ impl RuntimeProvider for MockProvider {
         &self,
         _local_addr: SocketAddr,
         server_addr: SocketAddr,
-    ) -> Pin<Box<dyn Future<Output = Result<Self::Udp, io::Error>> + Send>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Self::Udp, io::Error>>>> {
         self.new_connection_calls
             .lock()
             .unwrap()

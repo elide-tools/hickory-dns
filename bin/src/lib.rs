@@ -247,7 +247,7 @@ impl DnsServer {
             let collector = Collector::default();
             collector.describe(); // add metric descriptions
 
-            let process_metrics_collector = tokio::spawn(async move {
+            let process_metrics_collector = tokio::task::spawn_local(async move {
                 loop {
                     sleep(Duration::from_secs(1)).await;
                     collector.collect();
@@ -427,7 +427,7 @@ impl DnsServer {
         #[cfg(unix)]
         {
             let token = server.shutdown_token().clone();
-            tokio::spawn(async move {
+            tokio::task::spawn_local(async move {
                 signal.recv().await;
                 token.cancel();
             });
@@ -449,7 +449,7 @@ impl DnsServer {
         if let Some(timeout) = sd_notify::watchdog_enabled() {
             let interval = timeout / 2;
             let token = server.shutdown_token().clone();
-            tokio::spawn(async move {
+            tokio::task::spawn_local(async move {
                 loop {
                     sleep(interval).await;
                     if token.is_cancelled() {

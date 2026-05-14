@@ -65,15 +65,21 @@ mod tests {
         assert_ne!(response.iter().count(), 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_google_tls() {
+        tokio::task::LocalSet::new().run_until(async move {
         subscribe();
         tls_test(ResolverConfig::tls(&GOOGLE)).await
+    
+        }).await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_cloudflare_tls() {
+        tokio::task::LocalSet::new().run_until(async move {
         subscribe();
         tls_test(ResolverConfig::tls(&CLOUDFLARE)).await
+    
+        }).await
     }
 }

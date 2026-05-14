@@ -198,7 +198,7 @@ impl ForwardZoneHandler<TokioRuntimeProvider> {
     }
 }
 
-#[async_trait::async_trait]
+#[async_trait::async_trait(?Send)]
 impl<P: ConnectionProvider> ZoneHandler for ForwardZoneHandler<P> {
     /// Always External
     fn zone_type(&self) -> ZoneType {

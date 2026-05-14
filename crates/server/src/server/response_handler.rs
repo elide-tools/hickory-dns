@@ -15,8 +15,8 @@ use crate::{
 };
 
 /// A handler for send a response to a client
-#[async_trait::async_trait]
-pub trait ResponseHandler: Clone + Send + Sync + Unpin + 'static {
+#[async_trait::async_trait(?Send)]
+pub trait ResponseHandler: Clone + Unpin + 'static {
     // TODO: add associated error type
     //type Error;
 
@@ -54,7 +54,7 @@ impl ResponseHandle {
     }
 }
 
-#[async_trait::async_trait]
+#[async_trait::async_trait(?Send)]
 impl ResponseHandler for ResponseHandle {
     /// Serializes and sends a message to the wrapped handle
     async fn send_response<'a>(

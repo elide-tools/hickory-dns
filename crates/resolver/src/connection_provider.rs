@@ -47,11 +47,11 @@ use crate::{
 
 /// Create `DnsHandle` with the help of `RuntimeProvider`.
 /// This trait is designed for customization.
-pub trait ConnectionProvider: 'static + Clone + Send + Sync + Unpin {
+pub trait ConnectionProvider: 'static + Clone + Unpin {
     /// The handle to the connection for sending DNS requests.
-    type Conn: DnsHandle + Clone + Send + Sync + 'static;
+    type Conn: DnsHandle + Clone + 'static;
     /// Ths future is responsible for spawning any background tasks as necessary.
-    type FutureConn: Future<Output = Result<Self::Conn, NetError>> + Send + 'static;
+    type FutureConn: Future<Output = Result<Self::Conn, NetError>> + 'static;
     /// Provider that handles the underlying I/O and timing.
     type RuntimeProvider: RuntimeProvider;
 
@@ -69,7 +69,7 @@ pub trait ConnectionProvider: 'static + Clone + Send + Sync + Unpin {
 
 impl<P: RuntimeProvider> ConnectionProvider for P {
     type Conn = DnsExchange<P>;
-    type FutureConn = Pin<Box<dyn Future<Output = Result<Self::Conn, NetError>> + Send + 'static>>;
+    type FutureConn = Pin<Box<dyn Future<Output = Result<Self::Conn, NetError>> + 'static>>;
     type RuntimeProvider = P;
 
     fn new_connection(
@@ -339,10 +339,14 @@ mod tests {
     use crate::net::tls::client_config;
 
     #[cfg(feature = "__h3")]
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_google_h3() {
-        subscribe();
-        h3_test(ResolverConfig::h3(&GOOGLE)).await
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                h3_test(ResolverConfig::h3(&GOOGLE)).await
+            })
+            .await
     }
 
     #[cfg(feature = "__h3")]
@@ -370,25 +374,29 @@ mod tests {
     }
 
     #[cfg(feature = "__quic")]
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_adguard_quic() {
-        subscribe();
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
 
-        // AdGuard requires SNI.
-        let config = client_config().unwrap();
+                // AdGuard requires SNI.
+                let config = client_config().unwrap();
 
-        let group = ServerGroup {
-            ips: &[
-                IpAddr::from([94, 140, 14, 140]),
-                IpAddr::from([94, 140, 14, 141]),
-                IpAddr::from([0x2a10, 0x50c0, 0, 0, 0, 0, 0x1, 0xff]),
-                IpAddr::from([0x2a10, 0x50c0, 0, 0, 0, 0, 0x2, 0xff]),
-            ],
-            server_name: "unfiltered.adguard-dns.com",
-            path: "/dns-query",
-        };
+                let group = ServerGroup {
+                    ips: &[
+                        IpAddr::from([94, 140, 14, 140]),
+                        IpAddr::from([94, 140, 14, 141]),
+                        IpAddr::from([0x2a10, 0x50c0, 0, 0, 0, 0, 0x1, 0xff]),
+                        IpAddr::from([0x2a10, 0x50c0, 0, 0, 0, 0, 0x2, 0xff]),
+                    ],
+                    server_name: "unfiltered.adguard-dns.com",
+                    path: "/dns-query",
+                };
 
-        quic_test(ResolverConfig::quic(&group), config).await
+                quic_test(ResolverConfig::quic(&group), config).await
+            })
+            .await
     }
 
     #[cfg(feature = "__quic")]
@@ -419,17 +427,25 @@ mod tests {
     }
 
     #[cfg(feature = "__https")]
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_google_https() {
-        subscribe();
-        https_test(ResolverConfig::https(&GOOGLE)).await
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                https_test(ResolverConfig::https(&GOOGLE)).await
+            })
+            .await
     }
 
     #[cfg(feature = "__https")]
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_cloudflare_https() {
-        subscribe();
-        https_test(ResolverConfig::https(&CLOUDFLARE)).await
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                https_test(ResolverConfig::https(&CLOUDFLARE)).await
+            })
+            .await
     }
 
     #[cfg(feature = "__https")]
@@ -456,17 +472,25 @@ mod tests {
     }
 
     #[cfg(feature = "__tls")]
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_google_tls() {
-        subscribe();
-        tls_test(ResolverConfig::tls(&GOOGLE)).await
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                tls_test(ResolverConfig::tls(&GOOGLE)).await
+            })
+            .await
     }
 
     #[cfg(feature = "__tls")]
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_cloudflare_tls() {
-        subscribe();
-        tls_test(ResolverConfig::tls(&CLOUDFLARE)).await
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                tls_test(ResolverConfig::tls(&CLOUDFLARE)).await
+            })
+            .await
     }
 
     #[cfg(feature = "__tls")]

@@ -55,33 +55,33 @@
 //!
 //! ## Using the Tokio/Async Resolver
 //!
+//! The compio fork drops `Send`/`Sync` from `Resolver`, so the runtime must
+//! be a current-thread tokio runtime hosting a `LocalSet`.
+//!
 //! ```rust
 //! # fn main() {
 //! # #[cfg(feature = "tokio")]
 //! # {
 //! use std::net::*;
-//! use tokio::runtime::Runtime;
+//! use tokio::runtime::Builder;
+//! use tokio::task::LocalSet;
 //! use hickory_resolver::Resolver;
 //! use hickory_resolver::net::runtime::TokioRuntimeProvider;
 //! use hickory_resolver::config::*;
 //!
-//! // We need a Tokio Runtime to run the resolver
-//! //  this is responsible for running all Future tasks and registering interest in IO channels
-//! let mut io_loop = Runtime::new().unwrap();
+//! // Single-threaded tokio runtime, plus a LocalSet for non-Send tasks.
+//! let io_loop = Builder::new_current_thread().enable_all().build().unwrap();
+//! let local = LocalSet::new();
 //!
-//! // Construct a new Resolver with default configuration options
-//! let resolver = Resolver::builder_with_config(
-//!     ResolverConfig::udp_and_tcp(&GOOGLE),
-//!     TokioRuntimeProvider::default()
-//! ).build().unwrap();
+//! let response = io_loop.block_on(local.run_until(async move {
+//!     // Construct a new Resolver with default configuration options
+//!     let resolver = Resolver::builder_with_config(
+//!         ResolverConfig::udp_and_tcp(&GOOGLE),
+//!         TokioRuntimeProvider::default()
+//!     ).build().unwrap();
 //!
-//! // Lookup the IP addresses associated with a name.
-//! // This returns a future that will lookup the IP addresses, it must be run in the Core to
-//! //  to get the actual result.
-//! let lookup_future = resolver.lookup_ip("www.example.com.");
-//!
-//! // Run the lookup until it resolves or errors
-//! let mut response = io_loop.block_on(lookup_future).unwrap();
+//!     resolver.lookup_ip("www.example.com.").await.unwrap()
+//! }));
 //!
 //! // There can be many addresses associated with the name,
 //! //  this can return IPv4 and/or IPv6 addresses

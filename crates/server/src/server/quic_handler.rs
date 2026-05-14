@@ -69,7 +69,7 @@ pub(super) async fn handle_quic_with_server(
         }
 
         let cx = cx.clone();
-        inner_join_set.spawn(async move {
+        inner_join_set.spawn_local(async move {
             debug!("starting quic stream request from: {src_addr}");
 
             // TODO: need to consider timeout of total connect...
@@ -142,7 +142,7 @@ pub(crate) async fn quic_handler(
 #[derive(Clone)]
 struct QuicResponseHandle(Arc<Mutex<QuicStream>>);
 
-#[async_trait::async_trait]
+#[async_trait::async_trait(?Send)]
 impl ResponseHandler for QuicResponseHandle {
     // TODO: rethink this entire interface
     async fn send_response<'a>(

@@ -18,52 +18,56 @@ use std::sync::Arc;
 use test_support::subscribe;
 use tokio::net::UdpSocket;
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_truncation() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
-    let udp_socket = UdpSocket::bind(&addr).await.unwrap();
+            let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+            let udp_socket = UdpSocket::bind(&addr).await.unwrap();
 
-    let nameserver = udp_socket.local_addr().unwrap();
-    println!("udp_socket on port: {nameserver}");
+            let nameserver = udp_socket.local_addr().unwrap();
+            println!("udp_socket on port: {nameserver}");
 
-    // Create and start the server.
-    let mut server = Server::new(new_large_catalog(128));
-    server.register_socket(udp_socket);
+            // Create and start the server.
+            let mut server = Server::new(new_large_catalog(128));
+            server.register_socket(udp_socket);
 
-    // Create the UDP client.
-    let stream = UdpClientStream::builder(nameserver, TokioRuntimeProvider::new()).build();
-    let (client, bg) = Client::<TokioRuntimeProvider>::from_sender(stream);
+            // Create the UDP client.
+            let stream = UdpClientStream::builder(nameserver, TokioRuntimeProvider::new()).build();
+            let (client, bg) = Client::<TokioRuntimeProvider>::from_sender(stream);
 
-    // Run the client exchange in the background.
-    tokio::spawn(bg);
+            // Run the client exchange in the background.
+            tokio::task::spawn_local(bg);
 
-    // Build the query.
-    let max_payload = 512;
-    let mut msg = Message::query();
-    msg.add_query({
-        let mut query = Query::new(large_name(), RecordType::A);
-        query.set_query_class(DNSClass::IN);
-        query
-    });
-    msg.metadata.recursion_desired = true;
-    msg.edns = Some({
-        let mut edns = Edns::new();
-        edns.set_max_payload(max_payload).set_version(0);
-        edns
-    });
+            // Build the query.
+            let max_payload = 512;
+            let mut msg = Message::query();
+            msg.add_query({
+                let mut query = Query::new(large_name(), RecordType::A);
+                query.set_query_class(DNSClass::IN);
+                query
+            });
+            msg.metadata.recursion_desired = true;
+            msg.edns = Some({
+                let mut edns = Edns::new();
+                edns.set_max_payload(max_payload).set_version(0);
+                edns
+            });
 
-    let result = client
-        .send(DnsRequest::from(msg))
-        .first_answer()
+            let result = client
+                .send(DnsRequest::from(msg))
+                .first_answer()
+                .await
+                .expect("query failed");
+
+            assert!(result.metadata.truncation);
+            assert_eq!(max_payload, result.max_payload());
+
+            server.shutdown_gracefully().await.unwrap();
+        })
         .await
-        .expect("query failed");
-
-    assert!(result.metadata.truncation);
-    assert_eq!(max_payload, result.max_payload());
-
-    server.shutdown_gracefully().await.unwrap();
 }
 
 fn new_large_catalog(num_records: u32) -> Catalog {

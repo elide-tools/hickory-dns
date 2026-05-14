@@ -75,7 +75,7 @@ where
 
 impl<C> CachingClient<C>
 where
-    C: DnsHandle + Send + 'static,
+    C: DnsHandle + 'static,
 {
     #[doc(hidden)]
     pub fn new(max_size: u64, client: C, preserve_intermediates: bool) -> Self {

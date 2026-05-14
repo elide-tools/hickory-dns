@@ -901,127 +901,142 @@ mod tests {
     use crate::proto::rr::rdata::NULL;
     use crate::proto::rr::{Name, RData, Record, RecordType};
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_name_server() {
-        subscribe();
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
 
-        let options = ResolverOpts::default();
-        let config = NameServerConfig::udp(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)));
-        let name_server = Arc::new(NameServer::new(
-            [].into_iter(),
-            config,
-            &options,
-            TokioRuntimeProvider::default(),
-        ));
-
-        let cx = Arc::new(PoolContext::new(options, TlsConfig::new().unwrap()));
-        let name = Name::parse("www.example.com.", None).unwrap();
-        let response = name_server
-            .send(
-                DnsRequest::from_query(
-                    Query::new(name.clone(), RecordType::A),
-                    DnsRequestOptions::default(),
-                ),
-                ConnectionPolicy::default(),
-                &cx,
-            )
-            .await
-            .expect("query failed");
-        assert_eq!(response.response_code, ResponseCode::NoError);
-    }
-
-    #[tokio::test]
-    async fn test_failed_name_server() {
-        subscribe();
-
-        let options = ResolverOpts {
-            timeout: Duration::from_millis(1), // this is going to fail, make it fail fast...
-            ..ResolverOpts::default()
-        };
-
-        let config = NameServerConfig::udp(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 252)));
-        let name_server = Arc::new(NameServer::new(
-            [],
-            config,
-            &options,
-            TokioRuntimeProvider::default(),
-        ));
-
-        let cx = Arc::new(PoolContext::new(options, TlsConfig::new().unwrap()));
-        let name = Name::parse("www.example.com.", None).unwrap();
-        assert!(
-            name_server
-                .send(
-                    DnsRequest::from_query(
-                        Query::new(name.clone(), RecordType::A),
-                        DnsRequestOptions::default(),
-                    ),
-                    ConnectionPolicy::default(),
-                    &cx
-                )
-                .await
-                .is_err()
-        );
-    }
-
-    #[tokio::test]
-    async fn case_randomization_query_preserved() {
-        subscribe();
-
-        let provider = TokioRuntimeProvider::default();
-        let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let server_addr = server.local_addr().unwrap();
-        let name = Name::from_str("dead.beef.").unwrap();
-        let data = b"DEADBEEF";
-
-        spawn({
-            let name = name.clone();
-            async move {
-                let mut buffer = [0_u8; 512];
-                let (len, addr) = server.recv_from(&mut buffer).await.unwrap();
-                let request = Message::from_vec(&buffer[0..len]).unwrap();
-                let mut response = Message::response(request.id, request.op_code);
-                response.add_queries(request.queries.to_vec());
-                response.add_answer(Record::from_rdata(
-                    name,
-                    0,
-                    RData::NULL(NULL::with(data.to_vec())),
+                let options = ResolverOpts::default();
+                let config = NameServerConfig::udp(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)));
+                let name_server = Arc::new(NameServer::new(
+                    [].into_iter(),
+                    config,
+                    &options,
+                    TokioRuntimeProvider::default(),
                 ));
-                let response_buffer = response.to_vec().unwrap();
-                server.send_to(&response_buffer, addr).await.unwrap();
-            }
-        });
 
-        let config = NameServerConfig {
-            ip: server_addr.ip(),
-            trust_negative_responses: true,
-            connections: vec![ConnectionConfig {
-                port: server_addr.port(),
-                protocol: ProtocolConfig::Udp,
-                bind_addr: None,
-            }],
-        };
-
-        let resolver_opts = ResolverOpts {
-            case_randomization: true,
-            ..Default::default()
-        };
-
-        let cx = Arc::new(PoolContext::new(resolver_opts, TlsConfig::new().unwrap()));
-        let mut request_options = DnsRequestOptions::default();
-        request_options.case_randomization = true;
-        let ns = Arc::new(NameServer::new([], config, &cx.options, provider));
-        let response = ns
-            .send(
-                DnsRequest::from_query(Query::new(name.clone(), RecordType::NULL), request_options),
-                ConnectionPolicy::default(),
-                &cx,
-            )
+                let cx = Arc::new(PoolContext::new(options, TlsConfig::new().unwrap()));
+                let name = Name::parse("www.example.com.", None).unwrap();
+                let response = name_server
+                    .send(
+                        DnsRequest::from_query(
+                            Query::new(name.clone(), RecordType::A),
+                            DnsRequestOptions::default(),
+                        ),
+                        ConnectionPolicy::default(),
+                        &cx,
+                    )
+                    .await
+                    .expect("query failed");
+                assert_eq!(response.response_code, ResponseCode::NoError);
+            })
             .await
-            .unwrap();
+    }
 
-        let response_query_name = &response.queries.first().unwrap().name;
-        assert!(response_query_name.eq_case(&name));
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_failed_name_server() {
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+
+                let options = ResolverOpts {
+                    timeout: Duration::from_millis(1), // this is going to fail, make it fail fast...
+                    ..ResolverOpts::default()
+                };
+
+                let config = NameServerConfig::udp(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 252)));
+                let name_server = Arc::new(NameServer::new(
+                    [],
+                    config,
+                    &options,
+                    TokioRuntimeProvider::default(),
+                ));
+
+                let cx = Arc::new(PoolContext::new(options, TlsConfig::new().unwrap()));
+                let name = Name::parse("www.example.com.", None).unwrap();
+                assert!(
+                    name_server
+                        .send(
+                            DnsRequest::from_query(
+                                Query::new(name.clone(), RecordType::A),
+                                DnsRequestOptions::default(),
+                            ),
+                            ConnectionPolicy::default(),
+                            &cx
+                        )
+                        .await
+                        .is_err()
+                );
+            })
+            .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn case_randomization_query_preserved() {
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+
+                let provider = TokioRuntimeProvider::default();
+                let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+                let server_addr = server.local_addr().unwrap();
+                let name = Name::from_str("dead.beef.").unwrap();
+                let data = b"DEADBEEF";
+
+                spawn({
+                    let name = name.clone();
+                    async move {
+                        let mut buffer = [0_u8; 512];
+                        let (len, addr) = server.recv_from(&mut buffer).await.unwrap();
+                        let request = Message::from_vec(&buffer[0..len]).unwrap();
+                        let mut response = Message::response(request.id, request.op_code);
+                        response.add_queries(request.queries.to_vec());
+                        response.add_answer(Record::from_rdata(
+                            name,
+                            0,
+                            RData::NULL(NULL::with(data.to_vec())),
+                        ));
+                        let response_buffer = response.to_vec().unwrap();
+                        server.send_to(&response_buffer, addr).await.unwrap();
+                    }
+                });
+
+                let config = NameServerConfig {
+                    ip: server_addr.ip(),
+                    trust_negative_responses: true,
+                    connections: vec![ConnectionConfig {
+                        port: server_addr.port(),
+                        protocol: ProtocolConfig::Udp,
+                        bind_addr: None,
+                    }],
+                };
+
+                let resolver_opts = ResolverOpts {
+                    case_randomization: true,
+                    ..Default::default()
+                };
+
+                let cx = Arc::new(PoolContext::new(resolver_opts, TlsConfig::new().unwrap()));
+                let mut request_options = DnsRequestOptions::default();
+                request_options.case_randomization = true;
+                let ns = Arc::new(NameServer::new([], config, &cx.options, provider));
+                let response = ns
+                    .send(
+                        DnsRequest::from_query(
+                            Query::new(name.clone(), RecordType::NULL),
+                            request_options,
+                        ),
+                        ConnectionPolicy::default(),
+                        &cx,
+                    )
+                    .await
+                    .unwrap();
+
+                let response_query_name = &response.queries.first().unwrap().name;
+                assert!(response_query_name.eq_case(&name));
+            })
+            .await
     }
 
     #[allow(clippy::extra_unused_type_parameters)]
@@ -1034,63 +1049,71 @@ mod tests {
         assert!(is_send_sync::<ConnectionMeta>());
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn test_stats_cmp() {
-        use std::cmp::Ordering;
-        let srtt_a = DecayingSrtt::new(Duration::from_micros(10));
-        let srtt_b = DecayingSrtt::new(Duration::from_micros(20));
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                use std::cmp::Ordering;
+                let srtt_a = DecayingSrtt::new(Duration::from_micros(10));
+                let srtt_b = DecayingSrtt::new(Duration::from_micros(20));
 
-        // No RTTs or failures have been recorded. The initial SRTTs should be
-        // compared.
-        assert_eq!(cmp(&srtt_a, &srtt_b), Ordering::Less);
+                // No RTTs or failures have been recorded. The initial SRTTs should be
+                // compared.
+                assert_eq!(cmp(&srtt_a, &srtt_b), Ordering::Less);
 
-        // Server A was used. Unused server B should now be preferred.
-        srtt_a.record(Duration::from_millis(30));
-        tokio::time::advance(Duration::from_secs(5)).await;
-        assert_eq!(cmp(&srtt_a, &srtt_b), Ordering::Greater);
+                // Server A was used. Unused server B should now be preferred.
+                srtt_a.record(Duration::from_millis(30));
+                tokio::time::advance(Duration::from_secs(5)).await;
+                assert_eq!(cmp(&srtt_a, &srtt_b), Ordering::Greater);
 
-        // Both servers have been used. Server A has a lower SRTT and should be
-        // preferred.
-        srtt_b.record(Duration::from_millis(50));
-        tokio::time::advance(Duration::from_secs(5)).await;
-        assert_eq!(cmp(&srtt_a, &srtt_b), Ordering::Less);
+                // Both servers have been used. Server A has a lower SRTT and should be
+                // preferred.
+                srtt_b.record(Duration::from_millis(50));
+                tokio::time::advance(Duration::from_secs(5)).await;
+                assert_eq!(cmp(&srtt_a, &srtt_b), Ordering::Less);
 
-        // Server A experiences a connection failure, which results in Server B
-        // being preferred.
-        srtt_a.record_failure();
-        tokio::time::advance(Duration::from_secs(5)).await;
-        assert_eq!(cmp(&srtt_a, &srtt_b), Ordering::Greater);
+                // Server A experiences a connection failure, which results in Server B
+                // being preferred.
+                srtt_a.record_failure();
+                tokio::time::advance(Duration::from_secs(5)).await;
+                assert_eq!(cmp(&srtt_a, &srtt_b), Ordering::Greater);
 
-        // Server A should eventually recover and once again be preferred.
-        while cmp(&srtt_a, &srtt_b) != Ordering::Less {
-            srtt_b.record(Duration::from_millis(50));
-            tokio::time::advance(Duration::from_secs(5)).await;
-        }
+                // Server A should eventually recover and once again be preferred.
+                while cmp(&srtt_a, &srtt_b) != Ordering::Less {
+                    srtt_b.record(Duration::from_millis(50));
+                    tokio::time::advance(Duration::from_secs(5)).await;
+                }
 
-        srtt_a.record(Duration::from_millis(30));
-        tokio::time::advance(Duration::from_secs(3)).await;
-        assert_eq!(cmp(&srtt_a, &srtt_b), Ordering::Less);
+                srtt_a.record(Duration::from_millis(30));
+                tokio::time::advance(Duration::from_secs(3)).await;
+                assert_eq!(cmp(&srtt_a, &srtt_b), Ordering::Less);
+            })
+            .await
     }
 
     fn cmp(a: &DecayingSrtt, b: &DecayingSrtt) -> cmp::Ordering {
         a.current().total_cmp(&b.current())
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn test_record_rtt() {
-        let srtt = DecayingSrtt::new(Duration::from_micros(10));
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let srtt = DecayingSrtt::new(Duration::from_micros(10));
 
-        let first_rtt = Duration::from_millis(50);
-        srtt.record(first_rtt);
+                let first_rtt = Duration::from_millis(50);
+                srtt.record(first_rtt);
 
-        // The first recorded RTT should replace the initial value.
-        assert_eq!(srtt.as_duration(), first_rtt);
+                // The first recorded RTT should replace the initial value.
+                assert_eq!(srtt.as_duration(), first_rtt);
 
-        tokio::time::advance(Duration::from_secs(3)).await;
+                tokio::time::advance(Duration::from_secs(3)).await;
 
-        // Subsequent RTTs should factor in previously recorded values.
-        srtt.record(Duration::from_millis(100));
-        assert_eq!(srtt.as_duration(), Duration::from_micros(81606));
+                // Subsequent RTTs should factor in previously recorded values.
+                srtt.record(Duration::from_millis(100));
+                assert_eq!(srtt.as_duration(), Duration::from_micros(81606));
+            })
+            .await
     }
 
     #[test]
@@ -1105,30 +1128,34 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn test_record_connection_failure() {
-        let srtt = DecayingSrtt::new(Duration::from_micros(10));
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let srtt = DecayingSrtt::new(Duration::from_micros(10));
 
-        // Verify that the SRTT value is initially replaced with the penalty and
-        // subsequent failures result in the penalty being added.
-        for failure_count in 1..4 {
-            srtt.record_failure();
-            assert_eq!(
-                srtt.as_duration(),
-                Duration::from_micros(
-                    DecayingSrtt::FAILURE_PENALTY
-                        .checked_mul(failure_count)
-                        .expect("checked_mul overflow")
-                        .into()
-                )
-            );
-            tokio::time::advance(Duration::from_secs(3)).await;
-        }
+                // Verify that the SRTT value is initially replaced with the penalty and
+                // subsequent failures result in the penalty being added.
+                for failure_count in 1..4 {
+                    srtt.record_failure();
+                    assert_eq!(
+                        srtt.as_duration(),
+                        Duration::from_micros(
+                            DecayingSrtt::FAILURE_PENALTY
+                                .checked_mul(failure_count)
+                                .expect("checked_mul overflow")
+                                .into()
+                        )
+                    );
+                    tokio::time::advance(Duration::from_secs(3)).await;
+                }
 
-        // Verify that the `last_update` timestamp was updated for a connection
-        // failure and is used in subsequent calculations.
-        srtt.record(Duration::from_millis(50));
-        assert_eq!(srtt.as_duration(), Duration::from_micros(197152));
+                // Verify that the `last_update` timestamp was updated for a connection
+                // failure and is used in subsequent calculations.
+                srtt.record(Duration::from_millis(50));
+                assert_eq!(srtt.as_duration(), Duration::from_micros(197152));
+            })
+            .await
     }
 
     #[test]
@@ -1147,24 +1174,28 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn test_decayed_srtt() {
-        let initial_srtt = 10;
-        let srtt = DecayingSrtt::new(Duration::from_micros(initial_srtt));
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let initial_srtt = 10;
+                let srtt = DecayingSrtt::new(Duration::from_micros(initial_srtt));
 
-        // No decay should be applied to the initial value.
-        assert_eq!(srtt.current() as u32, initial_srtt as u32);
+                // No decay should be applied to the initial value.
+                assert_eq!(srtt.current() as u32, initial_srtt as u32);
 
-        tokio::time::advance(Duration::from_secs(5)).await;
-        srtt.record(Duration::from_millis(100));
+                tokio::time::advance(Duration::from_secs(5)).await;
+                srtt.record(Duration::from_millis(100));
 
-        // The decay function should assume a minimum of one second has elapsed
-        // since the last update.
-        tokio::time::advance(Duration::from_millis(500)).await;
-        assert_eq!(srtt.current() as u32, 99445);
+                // The decay function should assume a minimum of one second has elapsed
+                // since the last update.
+                tokio::time::advance(Duration::from_millis(500)).await;
+                assert_eq!(srtt.current() as u32, 99445);
 
-        tokio::time::advance(Duration::from_secs(5)).await;
-        assert_eq!(srtt.current() as u32, 96990);
+                tokio::time::advance(Duration::from_secs(5)).await;
+                assert_eq!(srtt.current() as u32, 96990);
+            })
+            .await
     }
 }
 
@@ -1199,503 +1230,571 @@ mod opportunistic_enc_tests {
     use crate::net::NetError;
     use crate::net::xfer::Protocol;
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_select_connection_opportunistic_enc_disabled() {
-        let mut policy = ConnectionPolicy::default();
-        let connections = vec![
-            mock_connection(Protocol::Udp),
-            mock_connection(Protocol::Tcp),
-        ];
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let mut policy = ConnectionPolicy::default();
+                let connections = vec![
+                    mock_connection(Protocol::Udp),
+                    mock_connection(Protocol::Tcp),
+                ];
 
-        let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
-        let state = NameServerTransportState::default();
-        let opp_enc = OpportunisticEncryption::Disabled;
+                let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+                let state = NameServerTransportState::default();
+                let opp_enc = OpportunisticEncryption::Disabled;
 
-        // When opportunistic encryption is disabled, and disable_udp isn't active,
-        // we should select the UDP conn.
-        let selected = policy.select_connection(ns_ip, &state, &opp_enc, &connections);
-        assert!(selected.is_some());
-        assert_eq!(selected.unwrap().protocol, Protocol::Udp);
+                // When opportunistic encryption is disabled, and disable_udp isn't active,
+                // we should select the UDP conn.
+                let selected = policy.select_connection(ns_ip, &state, &opp_enc, &connections);
+                assert!(selected.is_some());
+                assert_eq!(selected.unwrap().protocol, Protocol::Udp);
 
-        // When opportunistic encryption is disabled, and disable_udp is active,
-        // we should select the TCP conn.
-        policy.disable_udp = true;
-        let selected = policy.select_connection(ns_ip, &state, &opp_enc, &connections);
-        assert!(selected.is_some());
-        assert_eq!(selected.unwrap().protocol, Protocol::Tcp);
-    }
-
-    #[tokio::test]
-    async fn test_select_connection_opportunistic_enc_enabled() {
-        let policy = ConnectionPolicy::default();
-        let connections = [
-            mock_connection(Protocol::Udp),
-            mock_connection(Protocol::Tcp),
-            // Include a pre-existing encrypted protocol connection.
-            mock_connection(Protocol::Tls),
-        ];
-
-        let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
-        let state = NameServerTransportState::default();
-        let opp_enc = &OpportunisticEncryption::Enabled {
-            config: OpportunisticEncryptionConfig::default(),
-        };
-
-        // When opportunistic encryption is enabled, and there is an encrypted connection available,
-        // we should always choose it as the most preferred.
-        let selected = policy.select_connection(ns_ip, &state, opp_enc, &connections);
-        assert!(selected.is_some());
-        assert_eq!(selected.unwrap().protocol, Protocol::Tls);
-    }
-
-    #[tokio::test]
-    async fn test_select_connection_opportunistic_enc_enabled_no_state() {
-        let mut policy = ConnectionPolicy::default();
-        let connections = [
-            mock_connection(Protocol::Udp),
-            mock_connection(Protocol::Tcp),
-            // No pre-existing encrypted protocol connection is available.
-        ];
-
-        let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
-        let state = NameServerTransportState::default();
-        let opp_enc = &OpportunisticEncryption::Enabled {
-            config: OpportunisticEncryptionConfig::default(),
-        };
-
-        // When opportunistic encryption is enabled, but there are no encrypted connections available,
-        // and we have no probe state, we should select the UDP conn.
-        let selected = policy.select_connection(ns_ip, &state, opp_enc, &connections);
-        assert!(selected.is_some());
-        assert_eq!(selected.unwrap().protocol, Protocol::Udp);
-
-        // When opportunistic encryption is enabled, but there are no encrypted connections available,
-        // and we have no probe state, we should select the TCP conn.
-        policy.disable_udp = true;
-        let selected = policy.select_connection(ns_ip, &state, opp_enc, &connections);
-        assert!(selected.is_some());
-        assert_eq!(selected.unwrap().protocol, Protocol::Tcp);
-    }
-
-    #[tokio::test]
-    async fn test_select_connection_opportunistic_enc_enabled_failed_probe() {
-        let policy = ConnectionPolicy::default();
-        let connections = [
-            mock_connection(Protocol::Udp),
-            mock_connection(Protocol::Tcp),
-            // No pre-existing encrypted protocol connection is available.
-        ];
-
-        let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
-        let mut state = NameServerTransportState::default();
-        let opp_enc = &OpportunisticEncryption::Enabled {
-            config: OpportunisticEncryptionConfig::default(),
-        };
-
-        // Update the state to reflect that we failed a previous probe attempt.
-        state.error_received(
-            ns_ip,
-            Protocol::Tls,
-            &NetError::from(io::Error::new(
-                io::ErrorKind::ConnectionRefused,
-                "nameserver refused TLS connection",
-            )),
-        );
-
-        // When opportunistic encryption is enabled, but there are no encrypted connections available,
-        // and our probe state indicates a failure, we should select the UDP conn.
-        let selected = policy.select_connection(ns_ip, &state, opp_enc, &connections);
-        assert!(selected.is_some());
-        assert_eq!(selected.unwrap().protocol, Protocol::Udp);
-    }
-
-    #[tokio::test]
-    async fn test_select_connection_opportunistic_enc_enabled_in_progress_probe() {
-        let policy = ConnectionPolicy::default();
-        let connections = [
-            mock_connection(Protocol::Udp),
-            mock_connection(Protocol::Tcp),
-            // No pre-existing encrypted protocol connection is available.
-        ];
-
-        let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
-        let mut state = NameServerTransportState::default();
-        let opp_enc = &OpportunisticEncryption::Enabled {
-            config: OpportunisticEncryptionConfig::default(),
-        };
-
-        // Update the state to reflect that we have an in-progress probe in-flight.
-        state.initiate_connection(ns_ip, Protocol::Tls);
-
-        // When opportunistic encryption is enabled, but there are no encrypted connections available,
-        // and our probe state indicates an in-flight probe, we should select the UDP conn.
-        let selected = policy.select_connection(ns_ip, &state, opp_enc, &connections);
-        assert!(selected.is_some());
-        assert_eq!(selected.unwrap().protocol, Protocol::Udp);
-
-        // Update the state to reflect that we completed the connection, but haven't
-        // received a response.
-        state.complete_connection(ns_ip, Protocol::Tls);
-
-        // In this case we should still select the UDP conn.
-        let selected = policy.select_connection(ns_ip, &state, opp_enc, &connections);
-        assert!(selected.is_some());
-        assert_eq!(selected.unwrap().protocol, Protocol::Udp);
-    }
-
-    #[tokio::test]
-    async fn test_select_connection_opportunistic_enc_enabled_stale_probe() {
-        let policy = ConnectionPolicy::default();
-        let connections = [
-            mock_connection(Protocol::Udp),
-            mock_connection(Protocol::Tcp),
-            // No pre-existing encrypted protocol connection is available.
-        ];
-
-        let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
-        let mut state = NameServerTransportState::default();
-        let opp_enc_config = OpportunisticEncryptionConfig {
-            persistence_period: Duration::from_secs(10),
-            ..OpportunisticEncryptionConfig::default()
-        };
-        let opp_enc = &OpportunisticEncryption::Enabled {
-            config: opp_enc_config.clone(),
-        };
-
-        // Update the state to reflect that we have successfully probed this NS.
-        state.complete_connection(ns_ip, Protocol::Tls);
-        state.response_received(ns_ip, Protocol::Tls);
-        // And then update the last response time to be too stale for consideration.
-        let stale_time =
-            SystemTime::now() - opp_enc_config.persistence_period - Duration::from_secs(1);
-        state.set_last_response(ns_ip, Protocol::Tls, stale_time);
-
-        // When opportunistic encryption is enabled, but there are no encrypted connections available,
-        // and our probe state indicates success that is too stale, we should select an unencrypted
-        // connection since the probe is no longer considered recent.
-        let selected = policy.select_connection(ns_ip, &state, opp_enc, &connections);
-        assert!(selected.is_some());
-        assert_eq!(selected.unwrap().protocol, Protocol::Udp);
-    }
-
-    #[tokio::test]
-    async fn test_select_connection_opportunistic_enc_enabled_good_probe() {
-        let policy = ConnectionPolicy::default();
-        let connections = [
-            mock_connection(Protocol::Udp),
-            mock_connection(Protocol::Tcp),
-            // No pre-existing encrypted protocol connection is available.
-        ];
-
-        let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
-        let mut state = NameServerTransportState::default();
-        let opp_enc = &OpportunisticEncryption::Enabled {
-            config: OpportunisticEncryptionConfig::default(),
-        };
-
-        // Update the state to reflect that we have successfully probed this NS within
-        // the persistence period and received a response.
-        state.complete_connection(ns_ip, Protocol::Tls);
-        state.response_received(ns_ip, Protocol::Tls);
-
-        // When opportunistic encryption is enabled, but there are no encrypted connections available,
-        // and our probe state indicates a recent enough success, we should return `None` so that
-        // we make a new encrypted connection.
-        let selected = policy.select_connection(ns_ip, &state, opp_enc, &connections);
-        assert!(selected.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_select_connection_config_opportunistic_enc_disabled() {
-        let mut policy = ConnectionPolicy::default();
-
-        let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
-        let configs = NameServerConfig::opportunistic_encryption(ns_ip).connections;
-
-        let state = NameServerTransportState::default();
-        let opp_enc = OpportunisticEncryption::Disabled;
-
-        // When opportunistic encryption is disabled, and disable_udp isn't active,
-        // we should select the UDP config.
-        let selected = policy.select_connection_config(ns_ip, &state, &opp_enc, &configs);
-        assert!(selected.is_some());
-        assert_eq!(selected.unwrap().protocol, ProtocolConfig::Udp);
-
-        // When opportunistic encryption is disabled, and disable_udp is active,
-        // we should select the TCP config.
-        policy.disable_udp = true;
-        let selected = policy.select_connection_config(ns_ip, &state, &opp_enc, &configs);
-        assert!(selected.is_some());
-        assert_eq!(selected.unwrap().protocol, ProtocolConfig::Tcp);
-    }
-
-    #[tokio::test]
-    async fn test_select_connection_config_opportunistic_enc_enabled_no_state() {
-        let mut policy = ConnectionPolicy::default();
-        let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
-        let configs = NameServerConfig::opportunistic_encryption(ns_ip).connections;
-
-        let state = NameServerTransportState::default();
-        let opp_enc = &OpportunisticEncryption::Enabled {
-            config: OpportunisticEncryptionConfig::default(),
-        };
-
-        // When opportunistic encryption is enabled, but we have no probe state,
-        // we should select the UDP config (default protocol ordering).
-        let selected = policy.select_connection_config(ns_ip, &state, opp_enc, &configs);
-        assert!(selected.is_some());
-        assert_eq!(selected.unwrap().protocol, ProtocolConfig::Udp);
-
-        // When opportunistic encryption is enabled, but we have no probe state,
-        // and disable_udp is active, we should select the TCP config.
-        policy.disable_udp = true;
-        let selected = policy.select_connection_config(ns_ip, &state, opp_enc, &configs);
-        assert!(selected.is_some());
-        assert_eq!(selected.unwrap().protocol, ProtocolConfig::Tcp);
-    }
-
-    #[tokio::test]
-    async fn test_select_connection_config_opportunistic_enc_enabled_failed_probe() {
-        let policy = ConnectionPolicy::default();
-        let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
-        let configs = NameServerConfig::opportunistic_encryption(ns_ip).connections;
-
-        let mut state = NameServerTransportState::default();
-        let opp_enc = &OpportunisticEncryption::Enabled {
-            config: OpportunisticEncryptionConfig::default(),
-        };
-
-        // Update the state to reflect that we failed a previous probe attempt.
-        state.error_received(
-            ns_ip,
-            Protocol::Tls,
-            &NetError::from(io::Error::new(
-                io::ErrorKind::ConnectionRefused,
-                "nameserver refused TLS connection",
-            )),
-        );
-
-        // When opportunistic encryption is enabled, but our probe state indicates a failure,
-        // we should select the UDP config.
-        let selected = policy.select_connection_config(ns_ip, &state, opp_enc, &configs);
-        assert!(selected.is_some());
-        assert_eq!(selected.unwrap().protocol, ProtocolConfig::Udp);
-    }
-
-    #[tokio::test]
-    async fn test_select_connection_config_opportunistic_enc_enabled_stale_probe() {
-        let policy = ConnectionPolicy::default();
-        let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
-        let configs = NameServerConfig::opportunistic_encryption(ns_ip).connections;
-
-        let mut state = NameServerTransportState::default();
-        let opp_enc_config = OpportunisticEncryptionConfig {
-            persistence_period: Duration::from_secs(10),
-            ..OpportunisticEncryptionConfig::default()
-        };
-        let opp_enc = &OpportunisticEncryption::Enabled {
-            config: opp_enc_config.clone(),
-        };
-
-        // Update the state to reflect that we have successfully probed this NS.
-        state.complete_connection(ns_ip, Protocol::Tls);
-        state.response_received(ns_ip, Protocol::Tls);
-        // And then update the last response time to be too stale for consideration.
-        let stale_time =
-            SystemTime::now() - opp_enc_config.persistence_period - Duration::from_secs(1);
-        state.set_last_response(ns_ip, Protocol::Tls, stale_time);
-
-        // When opportunistic encryption is enabled, but our probe state indicates success that is too stale,
-        // we should select an unencrypted config since the probe is no longer considered recent.
-        let selected = policy.select_connection_config(ns_ip, &state, opp_enc, &configs);
-        assert!(selected.is_some());
-        assert_eq!(selected.unwrap().protocol, ProtocolConfig::Udp);
-    }
-
-    #[tokio::test]
-    async fn test_select_connection_config_opportunistic_enc_enabled_good_probe() {
-        let policy = ConnectionPolicy::default();
-        let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
-        let configs = NameServerConfig::opportunistic_encryption(ns_ip).connections;
-
-        let mut state = NameServerTransportState::default();
-        let opp_enc = &OpportunisticEncryption::Enabled {
-            config: OpportunisticEncryptionConfig::default(),
-        };
-
-        // Update the state to reflect that we have successfully probed this NS within
-        // the persistence period and received a response.
-        state.complete_connection(ns_ip, Protocol::Tls);
-        state.response_received(ns_ip, Protocol::Tls);
-
-        // When opportunistic encryption is enabled, and our probe state indicates a recent enough success,
-        // we should select the encrypted config with highest priority.
-        let selected = policy.select_connection_config(ns_ip, &state, opp_enc, &configs);
-        assert!(selected.is_some());
-        assert!(matches!(
-            selected.unwrap().protocol,
-            ProtocolConfig::Tls { .. }
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_opportunistic_probe() {
-        subscribe();
-
-        // Enable opportunistic encryption
-        let cx = PoolContext::new(ResolverOpts::default(), TlsConfig::new().unwrap())
-            .with_opportunistic_encryption()
-            .with_probe_budget(10);
-
-        let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
-        let mock_provider = MockProvider::default();
-        assert!(
-            test_connected_mut_client(ns_ip, Arc::new(cx), &mock_provider)
-                .await
-                .is_ok()
-        );
-
-        let recorded_calls = mock_provider.new_connection_calls();
-        // We should have made two new connection calls.
-        assert_eq!(recorded_calls.len(), 2);
-        let (ips, protocols): (Vec<IpAddr>, Vec<ProtocolConfig>) =
-            recorded_calls.into_iter().unzip();
-        // All connections should be to the expected NS IP.
-        assert!(ips.iter().all(|ip| *ip == ns_ip));
-        // We should have made connections for both the UDP protocol, and the encrypted probe protocol.
-        let protocols = protocols
-            .iter()
-            .map(ProtocolConfig::to_protocol)
-            .collect::<Vec<_>>();
-        assert!(protocols.contains(&Protocol::Udp));
-        assert!(protocols.contains(&Protocol::Tls));
-    }
-
-    #[tokio::test]
-    async fn test_opportunistic_probe_skip_in_progress() {
-        subscribe();
-
-        let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
-        let cx = PoolContext::new(ResolverOpts::default(), TlsConfig::new().unwrap())
-            .with_opportunistic_encryption()
-            .with_probe_budget(10);
-
-        // Set up state to show an in-flight connection already initiated
-        cx.transport_state()
+                // When opportunistic encryption is disabled, and disable_udp is active,
+                // we should select the TCP conn.
+                policy.disable_udp = true;
+                let selected = policy.select_connection(ns_ip, &state, &opp_enc, &connections);
+                assert!(selected.is_some());
+                assert_eq!(selected.unwrap().protocol, Protocol::Tcp);
+            })
             .await
-            .initiate_connection(ns_ip, Protocol::Tls);
-
-        let mock_provider = MockProvider::default();
-        assert!(
-            test_connected_mut_client(ns_ip, Arc::new(cx), &mock_provider)
-                .await
-                .is_ok()
-        );
-
-        let recorded_calls = mock_provider.new_connection_calls();
-        // We should have made only one connection call (UDP), no probe because one is already in-flight
-        assert_eq!(recorded_calls.len(), 1);
-        let (ip, protocol) = &recorded_calls[0];
-        assert_eq!(*ip, ns_ip);
-        assert_eq!(protocol.to_protocol(), Protocol::Udp);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_select_connection_opportunistic_enc_enabled() {
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let policy = ConnectionPolicy::default();
+                let connections = [
+                    mock_connection(Protocol::Udp),
+                    mock_connection(Protocol::Tcp),
+                    // Include a pre-existing encrypted protocol connection.
+                    mock_connection(Protocol::Tls),
+                ];
+
+                let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+                let state = NameServerTransportState::default();
+                let opp_enc = &OpportunisticEncryption::Enabled {
+                    config: OpportunisticEncryptionConfig::default(),
+                };
+
+                // When opportunistic encryption is enabled, and there is an encrypted connection available,
+                // we should always choose it as the most preferred.
+                let selected = policy.select_connection(ns_ip, &state, opp_enc, &connections);
+                assert!(selected.is_some());
+                assert_eq!(selected.unwrap().protocol, Protocol::Tls);
+            })
+            .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_select_connection_opportunistic_enc_enabled_no_state() {
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let mut policy = ConnectionPolicy::default();
+                let connections = [
+                    mock_connection(Protocol::Udp),
+                    mock_connection(Protocol::Tcp),
+                    // No pre-existing encrypted protocol connection is available.
+                ];
+
+                let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+                let state = NameServerTransportState::default();
+                let opp_enc = &OpportunisticEncryption::Enabled {
+                    config: OpportunisticEncryptionConfig::default(),
+                };
+
+                // When opportunistic encryption is enabled, but there are no encrypted connections available,
+                // and we have no probe state, we should select the UDP conn.
+                let selected = policy.select_connection(ns_ip, &state, opp_enc, &connections);
+                assert!(selected.is_some());
+                assert_eq!(selected.unwrap().protocol, Protocol::Udp);
+
+                // When opportunistic encryption is enabled, but there are no encrypted connections available,
+                // and we have no probe state, we should select the TCP conn.
+                policy.disable_udp = true;
+                let selected = policy.select_connection(ns_ip, &state, opp_enc, &connections);
+                assert!(selected.is_some());
+                assert_eq!(selected.unwrap().protocol, Protocol::Tcp);
+            })
+            .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_select_connection_opportunistic_enc_enabled_failed_probe() {
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let policy = ConnectionPolicy::default();
+                let connections = [
+                    mock_connection(Protocol::Udp),
+                    mock_connection(Protocol::Tcp),
+                    // No pre-existing encrypted protocol connection is available.
+                ];
+
+                let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+                let mut state = NameServerTransportState::default();
+                let opp_enc = &OpportunisticEncryption::Enabled {
+                    config: OpportunisticEncryptionConfig::default(),
+                };
+
+                // Update the state to reflect that we failed a previous probe attempt.
+                state.error_received(
+                    ns_ip,
+                    Protocol::Tls,
+                    &NetError::from(io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        "nameserver refused TLS connection",
+                    )),
+                );
+
+                // When opportunistic encryption is enabled, but there are no encrypted connections available,
+                // and our probe state indicates a failure, we should select the UDP conn.
+                let selected = policy.select_connection(ns_ip, &state, opp_enc, &connections);
+                assert!(selected.is_some());
+                assert_eq!(selected.unwrap().protocol, Protocol::Udp);
+            })
+            .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_select_connection_opportunistic_enc_enabled_in_progress_probe() {
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let policy = ConnectionPolicy::default();
+                let connections = [
+                    mock_connection(Protocol::Udp),
+                    mock_connection(Protocol::Tcp),
+                    // No pre-existing encrypted protocol connection is available.
+                ];
+
+                let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+                let mut state = NameServerTransportState::default();
+                let opp_enc = &OpportunisticEncryption::Enabled {
+                    config: OpportunisticEncryptionConfig::default(),
+                };
+
+                // Update the state to reflect that we have an in-progress probe in-flight.
+                state.initiate_connection(ns_ip, Protocol::Tls);
+
+                // When opportunistic encryption is enabled, but there are no encrypted connections available,
+                // and our probe state indicates an in-flight probe, we should select the UDP conn.
+                let selected = policy.select_connection(ns_ip, &state, opp_enc, &connections);
+                assert!(selected.is_some());
+                assert_eq!(selected.unwrap().protocol, Protocol::Udp);
+
+                // Update the state to reflect that we completed the connection, but haven't
+                // received a response.
+                state.complete_connection(ns_ip, Protocol::Tls);
+
+                // In this case we should still select the UDP conn.
+                let selected = policy.select_connection(ns_ip, &state, opp_enc, &connections);
+                assert!(selected.is_some());
+                assert_eq!(selected.unwrap().protocol, Protocol::Udp);
+            })
+            .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_select_connection_opportunistic_enc_enabled_stale_probe() {
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let policy = ConnectionPolicy::default();
+                let connections = [
+                    mock_connection(Protocol::Udp),
+                    mock_connection(Protocol::Tcp),
+                    // No pre-existing encrypted protocol connection is available.
+                ];
+
+                let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+                let mut state = NameServerTransportState::default();
+                let opp_enc_config = OpportunisticEncryptionConfig {
+                    persistence_period: Duration::from_secs(10),
+                    ..OpportunisticEncryptionConfig::default()
+                };
+                let opp_enc = &OpportunisticEncryption::Enabled {
+                    config: opp_enc_config.clone(),
+                };
+
+                // Update the state to reflect that we have successfully probed this NS.
+                state.complete_connection(ns_ip, Protocol::Tls);
+                state.response_received(ns_ip, Protocol::Tls);
+                // And then update the last response time to be too stale for consideration.
+                let stale_time =
+                    SystemTime::now() - opp_enc_config.persistence_period - Duration::from_secs(1);
+                state.set_last_response(ns_ip, Protocol::Tls, stale_time);
+
+                // When opportunistic encryption is enabled, but there are no encrypted connections available,
+                // and our probe state indicates success that is too stale, we should select an unencrypted
+                // connection since the probe is no longer considered recent.
+                let selected = policy.select_connection(ns_ip, &state, opp_enc, &connections);
+                assert!(selected.is_some());
+                assert_eq!(selected.unwrap().protocol, Protocol::Udp);
+            })
+            .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_select_connection_opportunistic_enc_enabled_good_probe() {
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let policy = ConnectionPolicy::default();
+                let connections = [
+                    mock_connection(Protocol::Udp),
+                    mock_connection(Protocol::Tcp),
+                    // No pre-existing encrypted protocol connection is available.
+                ];
+
+                let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+                let mut state = NameServerTransportState::default();
+                let opp_enc = &OpportunisticEncryption::Enabled {
+                    config: OpportunisticEncryptionConfig::default(),
+                };
+
+                // Update the state to reflect that we have successfully probed this NS within
+                // the persistence period and received a response.
+                state.complete_connection(ns_ip, Protocol::Tls);
+                state.response_received(ns_ip, Protocol::Tls);
+
+                // When opportunistic encryption is enabled, but there are no encrypted connections available,
+                // and our probe state indicates a recent enough success, we should return `None` so that
+                // we make a new encrypted connection.
+                let selected = policy.select_connection(ns_ip, &state, opp_enc, &connections);
+                assert!(selected.is_none());
+            })
+            .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_select_connection_config_opportunistic_enc_disabled() {
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let mut policy = ConnectionPolicy::default();
+
+                let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+                let configs = NameServerConfig::opportunistic_encryption(ns_ip).connections;
+
+                let state = NameServerTransportState::default();
+                let opp_enc = OpportunisticEncryption::Disabled;
+
+                // When opportunistic encryption is disabled, and disable_udp isn't active,
+                // we should select the UDP config.
+                let selected = policy.select_connection_config(ns_ip, &state, &opp_enc, &configs);
+                assert!(selected.is_some());
+                assert_eq!(selected.unwrap().protocol, ProtocolConfig::Udp);
+
+                // When opportunistic encryption is disabled, and disable_udp is active,
+                // we should select the TCP config.
+                policy.disable_udp = true;
+                let selected = policy.select_connection_config(ns_ip, &state, &opp_enc, &configs);
+                assert!(selected.is_some());
+                assert_eq!(selected.unwrap().protocol, ProtocolConfig::Tcp);
+            })
+            .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_select_connection_config_opportunistic_enc_enabled_no_state() {
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let mut policy = ConnectionPolicy::default();
+                let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+                let configs = NameServerConfig::opportunistic_encryption(ns_ip).connections;
+
+                let state = NameServerTransportState::default();
+                let opp_enc = &OpportunisticEncryption::Enabled {
+                    config: OpportunisticEncryptionConfig::default(),
+                };
+
+                // When opportunistic encryption is enabled, but we have no probe state,
+                // we should select the UDP config (default protocol ordering).
+                let selected = policy.select_connection_config(ns_ip, &state, opp_enc, &configs);
+                assert!(selected.is_some());
+                assert_eq!(selected.unwrap().protocol, ProtocolConfig::Udp);
+
+                // When opportunistic encryption is enabled, but we have no probe state,
+                // and disable_udp is active, we should select the TCP config.
+                policy.disable_udp = true;
+                let selected = policy.select_connection_config(ns_ip, &state, opp_enc, &configs);
+                assert!(selected.is_some());
+                assert_eq!(selected.unwrap().protocol, ProtocolConfig::Tcp);
+            })
+            .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_select_connection_config_opportunistic_enc_enabled_failed_probe() {
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let policy = ConnectionPolicy::default();
+                let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+                let configs = NameServerConfig::opportunistic_encryption(ns_ip).connections;
+
+                let mut state = NameServerTransportState::default();
+                let opp_enc = &OpportunisticEncryption::Enabled {
+                    config: OpportunisticEncryptionConfig::default(),
+                };
+
+                // Update the state to reflect that we failed a previous probe attempt.
+                state.error_received(
+                    ns_ip,
+                    Protocol::Tls,
+                    &NetError::from(io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        "nameserver refused TLS connection",
+                    )),
+                );
+
+                // When opportunistic encryption is enabled, but our probe state indicates a failure,
+                // we should select the UDP config.
+                let selected = policy.select_connection_config(ns_ip, &state, opp_enc, &configs);
+                assert!(selected.is_some());
+                assert_eq!(selected.unwrap().protocol, ProtocolConfig::Udp);
+            })
+            .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_select_connection_config_opportunistic_enc_enabled_stale_probe() {
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let policy = ConnectionPolicy::default();
+                let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+                let configs = NameServerConfig::opportunistic_encryption(ns_ip).connections;
+
+                let mut state = NameServerTransportState::default();
+                let opp_enc_config = OpportunisticEncryptionConfig {
+                    persistence_period: Duration::from_secs(10),
+                    ..OpportunisticEncryptionConfig::default()
+                };
+                let opp_enc = &OpportunisticEncryption::Enabled {
+                    config: opp_enc_config.clone(),
+                };
+
+                // Update the state to reflect that we have successfully probed this NS.
+                state.complete_connection(ns_ip, Protocol::Tls);
+                state.response_received(ns_ip, Protocol::Tls);
+                // And then update the last response time to be too stale for consideration.
+                let stale_time =
+                    SystemTime::now() - opp_enc_config.persistence_period - Duration::from_secs(1);
+                state.set_last_response(ns_ip, Protocol::Tls, stale_time);
+
+                // When opportunistic encryption is enabled, but our probe state indicates success that is too stale,
+                // we should select an unencrypted config since the probe is no longer considered recent.
+                let selected = policy.select_connection_config(ns_ip, &state, opp_enc, &configs);
+                assert!(selected.is_some());
+                assert_eq!(selected.unwrap().protocol, ProtocolConfig::Udp);
+            })
+            .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_select_connection_config_opportunistic_enc_enabled_good_probe() {
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let policy = ConnectionPolicy::default();
+                let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+                let configs = NameServerConfig::opportunistic_encryption(ns_ip).connections;
+
+                let mut state = NameServerTransportState::default();
+                let opp_enc = &OpportunisticEncryption::Enabled {
+                    config: OpportunisticEncryptionConfig::default(),
+                };
+
+                // Update the state to reflect that we have successfully probed this NS within
+                // the persistence period and received a response.
+                state.complete_connection(ns_ip, Protocol::Tls);
+                state.response_received(ns_ip, Protocol::Tls);
+
+                // When opportunistic encryption is enabled, and our probe state indicates a recent enough success,
+                // we should select the encrypted config with highest priority.
+                let selected = policy.select_connection_config(ns_ip, &state, opp_enc, &configs);
+                assert!(selected.is_some());
+                assert!(matches!(
+                    selected.unwrap().protocol,
+                    ProtocolConfig::Tls { .. }
+                ));
+            })
+            .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_opportunistic_probe() {
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+
+                // Enable opportunistic encryption
+                let cx = PoolContext::new(ResolverOpts::default(), TlsConfig::new().unwrap())
+                    .with_opportunistic_encryption()
+                    .with_probe_budget(10);
+
+                let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+                let mock_provider = MockProvider::default();
+                assert!(
+                    test_connected_mut_client(ns_ip, Arc::new(cx), &mock_provider)
+                        .await
+                        .is_ok()
+                );
+
+                let recorded_calls = mock_provider.new_connection_calls();
+                // We should have made two new connection calls.
+                assert_eq!(recorded_calls.len(), 2);
+                let (ips, protocols): (Vec<IpAddr>, Vec<ProtocolConfig>) =
+                    recorded_calls.into_iter().unzip();
+                // All connections should be to the expected NS IP.
+                assert!(ips.iter().all(|ip| *ip == ns_ip));
+                // We should have made connections for both the UDP protocol, and the encrypted probe protocol.
+                let protocols = protocols
+                    .iter()
+                    .map(ProtocolConfig::to_protocol)
+                    .collect::<Vec<_>>();
+                assert!(protocols.contains(&Protocol::Udp));
+                assert!(protocols.contains(&Protocol::Tls));
+            })
+            .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_opportunistic_probe_skip_in_progress() {
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+
+                let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+                let cx = PoolContext::new(ResolverOpts::default(), TlsConfig::new().unwrap())
+                    .with_opportunistic_encryption()
+                    .with_probe_budget(10);
+
+                // Set up state to show an in-flight connection already initiated
+                cx.transport_state()
+                    .await
+                    .initiate_connection(ns_ip, Protocol::Tls);
+
+                let mock_provider = MockProvider::default();
+                assert!(
+                    test_connected_mut_client(ns_ip, Arc::new(cx), &mock_provider)
+                        .await
+                        .is_ok()
+                );
+
+                let recorded_calls = mock_provider.new_connection_calls();
+                // We should have made only one connection call (UDP), no probe because one is already in-flight
+                assert_eq!(recorded_calls.len(), 1);
+                let (ip, protocol) = &recorded_calls[0];
+                assert_eq!(*ip, ns_ip);
+                assert_eq!(protocol.to_protocol(), Protocol::Udp);
+            })
+            .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn test_opportunistic_probe_skip_recent_failure() {
-        subscribe();
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
 
-        let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
-        let cx = PoolContext::new(ResolverOpts::default(), TlsConfig::new().unwrap())
-            .with_opportunistic_encryption()
-            .with_probe_budget(10);
+                let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+                let cx = PoolContext::new(ResolverOpts::default(), TlsConfig::new().unwrap())
+                    .with_opportunistic_encryption()
+                    .with_probe_budget(10);
 
-        // Set up state to show a recent failure within the damping period
-        cx.transport_state().await.error_received(
-            ns_ip,
-            Protocol::Tls,
-            &NetError::from(io::Error::new(
-                io::ErrorKind::ConnectionRefused,
-                "connection refused",
-            )),
-        );
+                // Set up state to show a recent failure within the damping period
+                cx.transport_state().await.error_received(
+                    ns_ip,
+                    Protocol::Tls,
+                    &NetError::from(io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        "connection refused",
+                    )),
+                );
 
-        let mock_provider = MockProvider::default();
-        assert!(
-            test_connected_mut_client(ns_ip, Arc::new(cx), &mock_provider)
-                .await
-                .is_ok()
-        );
+                let mock_provider = MockProvider::default();
+                assert!(
+                    test_connected_mut_client(ns_ip, Arc::new(cx), &mock_provider)
+                        .await
+                        .is_ok()
+                );
 
-        let recorded_calls = mock_provider.new_connection_calls();
-        // We should have made only one connection call (UDP), no probe due to recent failure
-        assert_eq!(recorded_calls.len(), 1);
-        let (ip, protocol) = &recorded_calls[0];
-        assert_eq!(*ip, ns_ip);
-        assert_eq!(protocol.to_protocol(), Protocol::Udp);
+                let recorded_calls = mock_provider.new_connection_calls();
+                // We should have made only one connection call (UDP), no probe due to recent failure
+                assert_eq!(recorded_calls.len(), 1);
+                let (ip, protocol) = &recorded_calls[0];
+                assert_eq!(*ip, ns_ip);
+                assert_eq!(protocol.to_protocol(), Protocol::Udp);
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_opportunistic_probe_stale_failure() {
-        subscribe();
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
 
-        let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
-        let mut cx = PoolContext::new(ResolverOpts::default(), TlsConfig::new().unwrap())
-            .with_probe_budget(10);
-        let opp_enc_config = OpportunisticEncryptionConfig {
-            damping_period: Duration::from_secs(5),
-            ..OpportunisticEncryptionConfig::default()
-        };
-        cx.opportunistic_encryption = OpportunisticEncryption::Enabled {
-            config: opp_enc_config.clone(),
-        };
+                let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+                let mut cx = PoolContext::new(ResolverOpts::default(), TlsConfig::new().unwrap())
+                    .with_probe_budget(10);
+                let opp_enc_config = OpportunisticEncryptionConfig {
+                    damping_period: Duration::from_secs(5),
+                    ..OpportunisticEncryptionConfig::default()
+                };
+                cx.opportunistic_encryption = OpportunisticEncryption::Enabled {
+                    config: opp_enc_config.clone(),
+                };
 
-        // Set up state to show an old failure outside the damping period.
-        {
-            let mut state = cx.transport_state().await;
-            let old_failure_time =
-                SystemTime::now() - opp_enc_config.damping_period - Duration::from_secs(1);
-            state.set_failure_time(ns_ip, Protocol::Tls, old_failure_time);
-        }
+                // Set up state to show an old failure outside the damping period.
+                {
+                    let mut state = cx.transport_state().await;
+                    let old_failure_time =
+                        SystemTime::now() - opp_enc_config.damping_period - Duration::from_secs(1);
+                    state.set_failure_time(ns_ip, Protocol::Tls, old_failure_time);
+                }
 
-        let mock_provider = MockProvider::default();
-        assert!(
-            test_connected_mut_client(ns_ip, Arc::new(cx), &mock_provider)
-                .await
-                .is_ok()
-        );
+                let mock_provider = MockProvider::default();
+                assert!(
+                    test_connected_mut_client(ns_ip, Arc::new(cx), &mock_provider)
+                        .await
+                        .is_ok()
+                );
 
-        let recorded_calls = mock_provider.new_connection_calls();
-        // We should have made two connection calls (UDP + TLS probe) because the failure is old
-        assert_eq!(recorded_calls.len(), 2);
-        let protocols = recorded_calls
-            .iter()
-            .map(|(_, protocol)| protocol.to_protocol())
-            .collect::<Vec<_>>();
-        assert!(protocols.contains(&Protocol::Udp));
-        assert!(protocols.contains(&Protocol::Tls));
+                let recorded_calls = mock_provider.new_connection_calls();
+                // We should have made two connection calls (UDP + TLS probe) because the failure is old
+                assert_eq!(recorded_calls.len(), 2);
+                let protocols = recorded_calls
+                    .iter()
+                    .map(|(_, protocol)| protocol.to_protocol())
+                    .collect::<Vec<_>>();
+                assert!(protocols.contains(&Protocol::Udp));
+                assert!(protocols.contains(&Protocol::Tls));
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_opportunistic_probe_skip_no_budget() {
-        subscribe();
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
 
-        let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
-        let cx = PoolContext::new(ResolverOpts::default(), TlsConfig::new().unwrap())
-            .with_opportunistic_encryption();
-        let mock_provider = MockProvider::default();
-        // Set budget to 0 to simulate exhausted probe budget
-        assert!(
-            test_connected_mut_client(ns_ip, Arc::new(cx), &mock_provider)
-                .await
-                .is_ok()
-        );
+                let ns_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+                let cx = PoolContext::new(ResolverOpts::default(), TlsConfig::new().unwrap())
+                    .with_opportunistic_encryption();
+                let mock_provider = MockProvider::default();
+                // Set budget to 0 to simulate exhausted probe budget
+                assert!(
+                    test_connected_mut_client(ns_ip, Arc::new(cx), &mock_provider)
+                        .await
+                        .is_ok()
+                );
 
-        let recorded_calls = mock_provider.new_connection_calls();
-        // We should have made only one connection call (UDP), no probe due to exhausted budget
-        assert_eq!(recorded_calls.len(), 1);
-        let (ip, protocol) = &recorded_calls[0];
-        assert_eq!(*ip, ns_ip);
-        assert_eq!(protocol.to_protocol(), Protocol::Udp);
+                let recorded_calls = mock_provider.new_connection_calls();
+                // We should have made only one connection call (UDP), no probe due to exhausted budget
+                assert_eq!(recorded_calls.len(), 1);
+                let (ip, protocol) = &recorded_calls[0];
+                assert_eq!(*ip, ns_ip);
+                assert_eq!(protocol.to_protocol(), Protocol::Udp);
+            })
+            .await
     }
 
     fn mock_connection(protocol: Protocol) -> ConnectionState<MockProvider> {
@@ -2138,7 +2237,7 @@ mod mock_provider {
 
     impl ConnectionProvider for MockProvider {
         type Conn = MockClientHandle;
-        type FutureConn = Pin<Box<dyn Send + Future<Output = Result<Self::Conn, NetError>>>>;
+        type FutureConn = Pin<Box<dyn Future<Output = Result<Self::Conn, NetError>>>>;
         type RuntimeProvider = MockSyncRuntimeProvider;
 
         fn new_connection(
@@ -2180,7 +2279,7 @@ mod mock_provider {
     pub(super) struct MockClientHandle;
 
     impl DnsHandle for MockClientHandle {
-        type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, NetError>> + Send>>;
+        type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, NetError>>>>;
         type Runtime = MockSyncRuntimeProvider;
 
         fn send(&self, request: DnsRequest) -> Self::Response {
@@ -2215,7 +2314,7 @@ mod mock_provider {
             _server_addr: std::net::SocketAddr,
             _bind_addr: Option<std::net::SocketAddr>,
             _timeout: Option<Duration>,
-        ) -> Pin<Box<dyn Future<Output = Result<Self::Tcp, io::Error>> + Send>> {
+        ) -> Pin<Box<dyn Future<Output = Result<Self::Tcp, io::Error>>>> {
             unimplemented!();
         }
 
@@ -2224,7 +2323,7 @@ mod mock_provider {
             &self,
             _local_addr: std::net::SocketAddr,
             _server_addr: std::net::SocketAddr,
-        ) -> Pin<Box<dyn Future<Output = Result<Self::Udp, io::Error>> + Send>> {
+        ) -> Pin<Box<dyn Future<Output = Result<Self::Udp, io::Error>>>> {
             unimplemented!();
         }
     }
@@ -2237,7 +2336,7 @@ mod mock_provider {
     pub(super) struct MockSyncHandle;
 
     impl Spawn for MockSyncHandle {
-        fn spawn_bg(&mut self, future: impl Future<Output = ()> + Send + 'static) {
+        fn spawn_bg(&mut self, future: impl Future<Output = ()> + 'static) {
             // Instead of spawning the future as a background task, poll it synchronously
             // until completion.
             let waker = futures_util::task::noop_waker();

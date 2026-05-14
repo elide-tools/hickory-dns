@@ -103,7 +103,7 @@ pub(super) async fn handle_h2_with_acceptor(
         let tls_acceptor = tls_acceptor.clone();
         let dns_hostname = dns_hostname.clone();
         let http_endpoint = http_endpoint.clone();
-        inner_join_set.spawn(async move {
+        inner_join_set.spawn_local(async move {
             debug!("starting HTTPS request from: {src_addr}");
 
             // TODO: need to consider timeout of total connect...
@@ -180,7 +180,7 @@ pub(crate) async fn h2_handler(
         let dns_hostname = dns_hostname.clone();
         let http_endpoint = http_endpoint.clone();
         let responder = HttpsResponseHandle(Arc::new(Mutex::new(respond)));
-        tokio::spawn(async move {
+        tokio::task::spawn_local(async move {
             let body = match h2::message_from(dns_hostname, http_endpoint, request).await {
                 Ok(bytes) => bytes,
                 Err(err) => {
@@ -200,7 +200,7 @@ pub(crate) async fn h2_handler(
 #[derive(Clone)]
 struct HttpsResponseHandle(Arc<Mutex<server::SendResponse<Bytes>>>);
 
-#[async_trait::async_trait]
+#[async_trait::async_trait(?Send)]
 impl ResponseHandler for HttpsResponseHandle {
     async fn send_response<'a>(
         &mut self,

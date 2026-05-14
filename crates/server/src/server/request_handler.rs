@@ -188,8 +188,8 @@ impl std::ops::Deref for ResponseInfo {
 }
 
 /// Trait for handling incoming requests, and providing a message response.
-#[async_trait::async_trait]
-pub trait RequestHandler: Send + Sync + Unpin + 'static {
+#[async_trait::async_trait(?Send)]
+pub trait RequestHandler: Unpin + 'static {
     /// Determines what needs to happen given the type of request, i.e. Query or Update.
     ///
     /// # Arguments

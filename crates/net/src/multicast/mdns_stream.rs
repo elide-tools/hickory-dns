@@ -438,24 +438,28 @@ pub(crate) mod tests {
         LazyLock::new(|| Ipv6Addr::new(0xFF02, 0, 0, 0, 0, 0, 0, 0x00FA).into());
 
     // one_shot tests are basically clones from the udp tests
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     #[allow(unused_qualifications)] // https://github.com/rust-lang/rust/issues/149873
     async fn test_next_random_socket() {
-        subscribe();
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
 
-        let (stream, _) = MdnsStream::new(
-            SocketAddr::new(*TEST_MDNS_IPV4, BASE_TEST_PORT),
-            MdnsQueryType::OneShot,
-            Some(1),
-            None,
-            None,
-        );
-        let result = stream.await;
+                let (stream, _) = MdnsStream::new(
+                    SocketAddr::new(*TEST_MDNS_IPV4, BASE_TEST_PORT),
+                    MdnsQueryType::OneShot,
+                    Some(1),
+                    None,
+                    None,
+                );
+                let result = stream.await;
 
-        if let Err(error) = result {
-            println!("Random address error: {error:#?}");
-            panic!("failed to get next random address");
-        }
+                if let Err(error) = result {
+                    println!("Random address error: {error:#?}");
+                    panic!("failed to get next random address");
+                }
+            })
+            .await
     }
 
     // FIXME: reenable after breakage in async/await

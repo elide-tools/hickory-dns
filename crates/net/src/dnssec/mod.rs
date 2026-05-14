@@ -1020,7 +1020,7 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
 }
 
 impl<H: DnsHandle> DnsHandle for DnssecDnsHandle<H> {
-    type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, NetError>> + Send>>;
+    type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, NetError>>>>;
     type Runtime = H::Runtime;
 
     fn is_verifying_dnssec(&self) -> bool {

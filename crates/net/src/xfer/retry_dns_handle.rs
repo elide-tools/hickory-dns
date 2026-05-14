@@ -45,7 +45,7 @@ impl<H> RetryDnsHandle<H> {
 }
 
 impl<H: DnsHandle> DnsHandle for RetryDnsHandle<H> {
-    type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, NetError>> + Send + Unpin>>;
+    type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, NetError>> + Unpin>>;
     type Runtime = H::Runtime;
 
     fn send(&self, request: DnsRequest) -> Self::Response {
@@ -128,7 +128,7 @@ mod test {
     }
 
     impl DnsHandle for TestClient {
-        type Response = Box<dyn Stream<Item = Result<DnsResponse, NetError>> + Send + Unpin>;
+        type Response = Box<dyn Stream<Item = Result<DnsResponse, NetError>> + Unpin>;
         type Runtime = TokioRuntimeProvider;
 
         fn send(&self, _: DnsRequest) -> Self::Response {

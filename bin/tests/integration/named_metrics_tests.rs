@@ -74,634 +74,669 @@ use hickory_server::metrics::{
     ZONE_LOOKUPS_TOTAL, ZONE_RECORDS_MODIFIED_TOTAL, ZONE_RECORDS_TOTAL,
 };
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_prometheus_endpoint_startup() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let server = TestServer::start("example_forwarder.toml");
-    let metrics = &fetch_parse_check_metrics(&server.ports).await;
+            let server = TestServer::start("example_forwarder.toml");
+            let metrics = &fetch_parse_check_metrics(&server.ports).await;
 
-    // check process metrics
-    verify_metric(metrics, "process_cpu_seconds_total", &[], None);
-    verify_metric(metrics, "process_max_fds", &[], None);
-    verify_metric(metrics, "process_open_fds", &[], None);
-    verify_metric(metrics, "process_resident_memory_bytes", &[], None);
-    verify_metric(metrics, "process_start_time_seconds", &[], None);
-    verify_metric(metrics, "process_virtual_memory_bytes", &[], None);
+            // check process metrics
+            verify_metric(metrics, "process_cpu_seconds_total", &[], None);
+            verify_metric(metrics, "process_max_fds", &[], None);
+            verify_metric(metrics, "process_open_fds", &[], None);
+            verify_metric(metrics, "process_resident_memory_bytes", &[], None);
+            verify_metric(metrics, "process_start_time_seconds", &[], None);
+            verify_metric(metrics, "process_virtual_memory_bytes", &[], None);
 
-    #[cfg(not(windows))]
-    {
-        verify_metric(metrics, "process_virtual_memory_max_bytes", &[], None);
-        verify_metric(metrics, "process_threads", &[], None);
-    }
+            #[cfg(not(windows))]
+            {
+                verify_metric(metrics, "process_virtual_memory_max_bytes", &[], None);
+                verify_metric(metrics, "process_threads", &[], None);
+            }
 
-    // check config metrics
-    let info = [("version", hickory_server::version())];
-    let config_info = [
-        ("directory", "/var/named"),
-        ("disable_https", "false"),
-        ("disable_quic", "false"),
-        ("disable_tcp", "false"),
-        ("disable_tls", "false"),
-        ("disable_udp", "false"),
-        ("allow_networks", "0"), // move to separate counter hickory_config_allow_networks_total ?
-        ("deny_networks", "0"),  // move to separate counter hickory_config_deny_networks_total ?
-        ("zones", "6"),          // redundant ?
-    ];
-    verify_metric(metrics, BUILD_INFO, &info, Some(1f64));
-    verify_metric(metrics, CONFIG_INFO, &config_info, Some(1f64));
+            // check config metrics
+            let info = [("version", hickory_server::version())];
+            let config_info = [
+                ("directory", "/var/named"),
+                ("disable_https", "false"),
+                ("disable_quic", "false"),
+                ("disable_tcp", "false"),
+                ("disable_tls", "false"),
+                ("disable_udp", "false"),
+                ("allow_networks", "0"), // move to separate counter hickory_config_allow_networks_total ?
+                ("deny_networks", "0"), // move to separate counter hickory_config_deny_networks_total ?
+                ("zones", "6"),         // redundant ?
+            ];
+            verify_metric(metrics, BUILD_INFO, &info, Some(1f64));
+            verify_metric(metrics, CONFIG_INFO, &config_info, Some(1f64));
 
-    let store_forwarder = [("store", "forwarder")];
-    verify_metric(metrics, ZONES_TOTAL, &store_forwarder, Some(1f64));
+            let store_forwarder = [("store", "forwarder")];
+            verify_metric(metrics, ZONES_TOTAL, &store_forwarder, Some(1f64));
 
-    let store_file_primary = [("store", "file"), ("role", "primary")];
-    let store_file_secondary = [("store", "file"), ("role", "secondary")];
-    verify_metric(metrics, ZONES_TOTAL, &store_file_primary, Some(4f64));
-    verify_metric(metrics, ZONES_TOTAL, &store_file_secondary, Some(1f64));
+            let store_file_primary = [("store", "file"), ("role", "primary")];
+            let store_file_secondary = [("store", "file"), ("role", "secondary")];
+            verify_metric(metrics, ZONES_TOTAL, &store_file_primary, Some(4f64));
+            verify_metric(metrics, ZONES_TOTAL, &store_file_secondary, Some(1f64));
 
-    #[cfg(feature = "sqlite")]
-    {
-        let store_sqlite_primary = [("store", "sqlite"), ("role", "primary")];
-        let store_sqlite_secondary = [("store", "sqlite"), ("role", "secondary")];
-        verify_metric(metrics, ZONES_TOTAL, &store_sqlite_primary, Some(0f64));
-        verify_metric(metrics, ZONES_TOTAL, &store_sqlite_secondary, Some(0f64));
-    }
+            #[cfg(feature = "sqlite")]
+            {
+                let store_sqlite_primary = [("store", "sqlite"), ("role", "primary")];
+                let store_sqlite_secondary = [("store", "sqlite"), ("role", "secondary")];
+                verify_metric(metrics, ZONES_TOTAL, &store_sqlite_primary, Some(0f64));
+                verify_metric(metrics, ZONES_TOTAL, &store_sqlite_secondary, Some(0f64));
+            }
 
-    // check store metrics
-    // forwarder store only has QueryStoreMetrics
-    // sqlite store not initialized within example_forwarder.toml
-    let store_file = [("store", "file")];
-    verify_metric(metrics, ZONE_RECORDS_TOTAL, &store_file, Some(14f64));
+            // check store metrics
+            // forwarder store only has QueryStoreMetrics
+            // sqlite store not initialized within example_forwarder.toml
+            let store_file = [("store", "file")];
+            verify_metric(metrics, ZONE_RECORDS_TOTAL, &store_file, Some(14f64));
 
-    // check zone lookup metrics
-    verify_metric(
-        metrics,
-        ZONE_LOOKUPS_TOTAL,
-        &AUTHORITATIVE_PRIMARY_FILE_SUCCESS,
-        Some(0f64),
-    );
-    verify_metric(
-        metrics,
-        ZONE_LOOKUPS_TOTAL,
-        &AUTHORITATIVE_PRIMARY_FILE_FAILED,
-        Some(0f64),
-    );
-    verify_metric(
-        metrics,
-        ZONE_LOOKUPS_TOTAL,
-        &EXTERNAL_FORWARDED_FORWARDER_SUCCESS,
-        Some(0f64),
-    );
-    verify_metric(
-        metrics,
-        ZONE_LOOKUPS_TOTAL,
-        &EXTERNAL_FORWARDED_FORWARDER_FAILED,
-        Some(0f64),
-    );
+            // check zone lookup metrics
+            verify_metric(
+                metrics,
+                ZONE_LOOKUPS_TOTAL,
+                &AUTHORITATIVE_PRIMARY_FILE_SUCCESS,
+                Some(0f64),
+            );
+            verify_metric(
+                metrics,
+                ZONE_LOOKUPS_TOTAL,
+                &AUTHORITATIVE_PRIMARY_FILE_FAILED,
+                Some(0f64),
+            );
+            verify_metric(
+                metrics,
+                ZONE_LOOKUPS_TOTAL,
+                &EXTERNAL_FORWARDED_FORWARDER_SUCCESS,
+                Some(0f64),
+            );
+            verify_metric(
+                metrics,
+                ZONE_LOOKUPS_TOTAL,
+                &EXTERNAL_FORWARDED_FORWARDER_FAILED,
+                Some(0f64),
+            );
 
-    // sqlite store is not configured within example_forwarder.toml
-    // therefore StoreMetrics for sqlite are not initialized
+            // sqlite store is not configured within example_forwarder.toml
+            // therefore StoreMetrics for sqlite are not initialized
 
-    // currently this feature returns is NotImpl, only functional with sqlite && dnssec feature
-    // empty metrics available for file store as they are part of PersistentStoreMetrics
-    // migrate to Option within PersistentStoreMetrics ?
-    #[cfg(feature = "__dnssec")]
-    {
-        let store_file_added = [("store", "file"), ("operation", "added")];
-        let store_file_deleted = [("store", "file"), ("operation", "deleted")];
-        let store_file_updated = [("store", "file"), ("operation", "updated")];
+            // currently this feature returns is NotImpl, only functional with sqlite && dnssec feature
+            // empty metrics available for file store as they are part of PersistentStoreMetrics
+            // migrate to Option within PersistentStoreMetrics ?
+            #[cfg(feature = "__dnssec")]
+            {
+                let store_file_added = [("store", "file"), ("operation", "added")];
+                let store_file_deleted = [("store", "file"), ("operation", "deleted")];
+                let store_file_updated = [("store", "file"), ("operation", "updated")];
 
-        verify_metric(
-            metrics,
-            ZONE_RECORDS_MODIFIED_TOTAL,
-            &store_file_added,
-            Some(0f64),
-        );
-        verify_metric(
-            metrics,
-            ZONE_RECORDS_MODIFIED_TOTAL,
-            &store_file_deleted,
-            Some(0f64),
-        );
-        verify_metric(
-            metrics,
-            ZONE_RECORDS_MODIFIED_TOTAL,
-            &store_file_updated,
-            Some(0f64),
-        );
-    }
+                verify_metric(
+                    metrics,
+                    ZONE_RECORDS_MODIFIED_TOTAL,
+                    &store_file_added,
+                    Some(0f64),
+                );
+                verify_metric(
+                    metrics,
+                    ZONE_RECORDS_MODIFIED_TOTAL,
+                    &store_file_deleted,
+                    Some(0f64),
+                );
+                verify_metric(
+                    metrics,
+                    ZONE_RECORDS_MODIFIED_TOTAL,
+                    &store_file_updated,
+                    Some(0f64),
+                );
+            }
 
-    verify_all_histograms_have_buckets(metrics);
+            verify_all_histograms_have_buckets(metrics);
+        })
+        .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_request_response() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let server = TestServer::start("example_forwarder.toml");
-    let metrics = {
-        let mut client = create_local_client(&server.ports, None).await;
-        let response = client
-            .query(
-                Name::from_str("localhost.").unwrap(),
-                DNSClass::IN,
-                RecordType::A,
-            )
-            .await
-            .unwrap();
+            let server = TestServer::start("example_forwarder.toml");
+            let metrics = {
+                let mut client = create_local_client(&server.ports, None).await;
+                let response = client
+                    .query(
+                        Name::from_str("localhost.").unwrap(),
+                        DNSClass::IN,
+                        RecordType::A,
+                    )
+                    .await
+                    .unwrap();
 
-        if let RData::A(addr) = response.answers[0].data {
-            assert_eq!(addr, A::new(127, 0, 0, 1));
-        };
+                if let RData::A(addr) = response.answers[0].data {
+                    assert_eq!(addr, A::new(127, 0, 0, 1));
+                };
 
-        let response = client
-            .query(
-                Name::from_str("1.0.0.127.in-addr.arpa").unwrap(),
-                DNSClass::IN,
-                RecordType::PTR,
-            )
-            .await
-            .unwrap();
+                let response = client
+                    .query(
+                        Name::from_str("1.0.0.127.in-addr.arpa").unwrap(),
+                        DNSClass::IN,
+                        RecordType::PTR,
+                    )
+                    .await
+                    .unwrap();
 
-        if let RData::PTR(ptr) = &response.answers[0].data {
-            assert_eq!(*ptr, PTR("localhost.".parse().unwrap()));
-        };
+                if let RData::PTR(ptr) = &response.answers[0].data {
+                    assert_eq!(*ptr, PTR("localhost.".parse().unwrap()));
+                };
 
-        &fetch_parse_check_metrics(&server.ports).await
-    };
+                &fetch_parse_check_metrics(&server.ports).await
+            };
 
-    // check request
-    let request_operations = ["notify", "query", "status", "unknown", "update"];
-    request_operations.iter().for_each(|op| {
-        let value = if *op == "query" { 2f64 } else { 0f64 };
-        let op = [("operation", *op)];
-        verify_metric(metrics, REQUEST_OPERATIONS_TOTAL, &op, Some(value))
-    });
+            // check request
+            let request_operations = ["notify", "query", "status", "unknown", "update"];
+            request_operations.iter().for_each(|op| {
+                let value = if *op == "query" { 2f64 } else { 0f64 };
+                let op = [("operation", *op)];
+                verify_metric(metrics, REQUEST_OPERATIONS_TOTAL, &op, Some(value))
+            });
 
-    let flags = ["aa", "ad", "cd", "ra", "rd", "tc"];
-    flags.iter().for_each(|flag| {
-        let value = if *flag == "rd" { 2f64 } else { 0f64 };
-        let flag = [("flag", *flag)];
-        verify_metric(metrics, REQUEST_FLAGS_TOTAL, &flag, Some(value))
-    });
+            let flags = ["aa", "ad", "cd", "ra", "rd", "tc"];
+            flags.iter().for_each(|flag| {
+                let value = if *flag == "rd" { 2f64 } else { 0f64 };
+                let flag = [("flag", *flag)];
+                verify_metric(metrics, REQUEST_FLAGS_TOTAL, &flag, Some(value))
+            });
 
-    let protocols = ["tcp", "udp"];
-    protocols.iter().for_each(|proto| {
-        let value = if *proto == "tcp" { 2f64 } else { 0f64 };
-        let proto = [("protocol", *proto)];
-        verify_metric(metrics, REQUEST_PROTOCOLS_TOTAL, &proto, Some(value))
-    });
+            let protocols = ["tcp", "udp"];
+            protocols.iter().for_each(|proto| {
+                let value = if *proto == "tcp" { 2f64 } else { 0f64 };
+                let proto = [("protocol", *proto)];
+                verify_metric(metrics, REQUEST_PROTOCOLS_TOTAL, &proto, Some(value))
+            });
 
-    // check response
-    let response_codes = vec![
-        "bad_alg",
-        "bad_cookie",
-        "bad_key",
-        "bad_mode",
-        "bad_name",
-        "bad_sig",
-        "bad_time",
-        "bad_trunc",
-        "bad_vers",
-        "form_error",
-        "no_error",
-        "not_auth",
-        "not_imp",
-        "not_zone",
-        "nx_domain",
-        "nx_rrset",
-        "refused",
-        "serv_fail",
-        "unknown",
-        "yx_domain",
-        "yx_rrset",
-    ];
-    response_codes.iter().for_each(|code| {
-        let value = if *code == "no_error" { 2f64 } else { 0f64 };
-        let code = [("code", *code)];
-        verify_metric(metrics, RESPONSE_CODES_TOTAL, &code, Some(value))
-    });
+            // check response
+            let response_codes = vec![
+                "bad_alg",
+                "bad_cookie",
+                "bad_key",
+                "bad_mode",
+                "bad_name",
+                "bad_sig",
+                "bad_time",
+                "bad_trunc",
+                "bad_vers",
+                "form_error",
+                "no_error",
+                "not_auth",
+                "not_imp",
+                "not_zone",
+                "nx_domain",
+                "nx_rrset",
+                "refused",
+                "serv_fail",
+                "unknown",
+                "yx_domain",
+                "yx_rrset",
+            ];
+            response_codes.iter().for_each(|code| {
+                let value = if *code == "no_error" { 2f64 } else { 0f64 };
+                let code = [("code", *code)];
+                verify_metric(metrics, RESPONSE_CODES_TOTAL, &code, Some(value))
+            });
 
-    flags.iter().for_each(|flag| {
-        let value = if ["aa", "rd"].contains(flag) {
-            2f64
-        } else {
-            0f64
-        };
-        let flag = [("flag", *flag)];
-        verify_metric(metrics, RESPONSE_FLAGS_TOTAL, &flag, Some(value))
-    });
+            flags.iter().for_each(|flag| {
+                let value = if ["aa", "rd"].contains(flag) {
+                    2f64
+                } else {
+                    0f64
+                };
+                let flag = [("flag", *flag)];
+                verify_metric(metrics, RESPONSE_FLAGS_TOTAL, &flag, Some(value))
+            });
 
-    // check zone lookup metrics
-    verify_metric(
-        metrics,
-        ZONE_LOOKUPS_TOTAL,
-        &AUTHORITATIVE_PRIMARY_FILE_SUCCESS,
-        Some(1f64),
-    );
-    verify_metric(
-        metrics,
-        ZONE_LOOKUPS_TOTAL,
-        &[
-            ("type", "authoritative"),
-            ("role", "secondary"),
-            ("zone_handler", "file"),
-            ("success", "true"),
-        ],
-        Some(1f64),
-    );
-    verify_metric(
-        metrics,
-        ZONE_LOOKUPS_TOTAL,
-        &AUTHORITATIVE_PRIMARY_FILE_FAILED,
-        Some(0f64),
-    );
-    verify_metric(
-        metrics,
-        ZONE_LOOKUPS_TOTAL,
-        &EXTERNAL_FORWARDED_FORWARDER_SUCCESS,
-        Some(0f64),
-    );
-    verify_metric(
-        metrics,
-        ZONE_LOOKUPS_TOTAL,
-        &EXTERNAL_FORWARDED_FORWARDER_FAILED,
-        Some(0f64),
-    );
+            // check zone lookup metrics
+            verify_metric(
+                metrics,
+                ZONE_LOOKUPS_TOTAL,
+                &AUTHORITATIVE_PRIMARY_FILE_SUCCESS,
+                Some(1f64),
+            );
+            verify_metric(
+                metrics,
+                ZONE_LOOKUPS_TOTAL,
+                &[
+                    ("type", "authoritative"),
+                    ("role", "secondary"),
+                    ("zone_handler", "file"),
+                    ("success", "true"),
+                ],
+                Some(1f64),
+            );
+            verify_metric(
+                metrics,
+                ZONE_LOOKUPS_TOTAL,
+                &AUTHORITATIVE_PRIMARY_FILE_FAILED,
+                Some(0f64),
+            );
+            verify_metric(
+                metrics,
+                ZONE_LOOKUPS_TOTAL,
+                &EXTERNAL_FORWARDED_FORWARDER_SUCCESS,
+                Some(0f64),
+            );
+            verify_metric(
+                metrics,
+                ZONE_LOOKUPS_TOTAL,
+                &EXTERNAL_FORWARDED_FORWARDER_FAILED,
+                Some(0f64),
+            );
 
-    let record_types = [
-        "a",
-        "aaaa",
-        "aname",
-        "any",
-        "axfr",
-        "caa",
-        "cdnskey",
-        "cds",
-        "cert",
-        "cname",
-        "csync",
-        "dnskey",
-        "ds",
-        "hinfo",
-        "https",
-        "ixfr",
-        "key",
-        "mx",
-        "naptr",
-        "ns",
-        "nsec",
-        "nsec3",
-        "nsec3param",
-        "null",
-        "openpgpkey",
-        "opt",
-        "ptr",
-        "rrsig",
-        "sig",
-        "soa",
-        "srv",
-        "sshfp",
-        "svcb",
-        "tlsa",
-        "tsig",
-        "txt",
-        "unknown",
-        "zero",
-    ];
-    record_types.iter().for_each(|r#type| {
-        let value = if ["a", "ptr"].contains(r#type) {
-            1f64
-        } else {
-            0f64
-        };
-        let r#type = [("type", *r#type)];
-        for metric in [REQUEST_RECORD_TYPES_TOTAL, RESPONSE_RECORD_TYPES_TOTAL] {
-            verify_metric(metrics, metric, &r#type, Some(value))
-        }
-    });
+            let record_types = [
+                "a",
+                "aaaa",
+                "aname",
+                "any",
+                "axfr",
+                "caa",
+                "cdnskey",
+                "cds",
+                "cert",
+                "cname",
+                "csync",
+                "dnskey",
+                "ds",
+                "hinfo",
+                "https",
+                "ixfr",
+                "key",
+                "mx",
+                "naptr",
+                "ns",
+                "nsec",
+                "nsec3",
+                "nsec3param",
+                "null",
+                "openpgpkey",
+                "opt",
+                "ptr",
+                "rrsig",
+                "sig",
+                "soa",
+                "srv",
+                "sshfp",
+                "svcb",
+                "tlsa",
+                "tsig",
+                "txt",
+                "unknown",
+                "zero",
+            ];
+            record_types.iter().for_each(|r#type| {
+                let value = if ["a", "ptr"].contains(r#type) {
+                    1f64
+                } else {
+                    0f64
+                };
+                let r#type = [("type", *r#type)];
+                for metric in [REQUEST_RECORD_TYPES_TOTAL, RESPONSE_RECORD_TYPES_TOTAL] {
+                    verify_metric(metrics, metric, &r#type, Some(value))
+                }
+            });
 
-    let dns_classes = ["in", "ch", "hs", "none", "any", "unknown"];
-    dns_classes.iter().for_each(|class| {
-        let value = if *class == "in" { 2f64 } else { 0f64 };
-        let class = [("class", *class)];
-        for metric in [REQUEST_DNS_CLASSES_TOTAL, RESPONSE_DNS_CLASSES_TOTAL] {
-            verify_metric(metrics, metric, &class, Some(value))
-        }
-    });
+            let dns_classes = ["in", "ch", "hs", "none", "any", "unknown"];
+            dns_classes.iter().for_each(|class| {
+                let value = if *class == "in" { 2f64 } else { 0f64 };
+                let class = [("class", *class)];
+                for metric in [REQUEST_DNS_CLASSES_TOTAL, RESPONSE_DNS_CLASSES_TOTAL] {
+                    verify_metric(metrics, metric, &class, Some(value))
+                }
+            });
 
-    verify_all_histograms_have_buckets(metrics);
+            verify_all_histograms_have_buckets(metrics);
+        })
+        .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[cfg(all(feature = "blocklist", feature = "metrics"))]
 async fn test_blocklist_metrics() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let server = TestServer::start("chained_blocklist.toml");
-    let metrics = {
-        let mut client = create_local_client(&server.ports, None).await;
-        let response = retry_client_lookup(
-            &mut client,
-            Name::from_str("example.com.").unwrap(),
-            DNSClass::IN,
-            RecordType::A,
-        )
+            let server = TestServer::start("chained_blocklist.toml");
+            let metrics = {
+                let mut client = create_local_client(&server.ports, None).await;
+                let response = retry_client_lookup(
+                    &mut client,
+                    Name::from_str("example.com.").unwrap(),
+                    DNSClass::IN,
+                    RecordType::A,
+                )
+                .await
+                .unwrap();
+
+                let RData::A(addr) = response.answers[0].data else {
+                    panic!("expected A record response");
+                };
+                assert_eq!(addr, A::new(192, 0, 2, 1));
+
+                // com. should be in the cache already and isn't on the test blocklists.
+                let response = retry_client_lookup(
+                    &mut client,
+                    Name::from_str("com.").unwrap(),
+                    DNSClass::IN,
+                    RecordType::NS,
+                )
+                .await
+                .unwrap();
+
+                let RData::NS(_addr) = &response.answers[0].data else {
+                    panic!("expected NS record response");
+                };
+
+                &fetch_parse_check_metrics(&server.ports).await
+            };
+
+            verify_metric(metrics, blocklist::ENTRIES_TOTAL, &[], Some(6.0));
+            verify_metric(metrics, blocklist::BLOCKED_QUERIES_TOTAL, &[], Some(1.0));
+            verify_metric(metrics, blocklist::QUERIES_TOTAL, &[], Some(2.0));
+            verify_metric(metrics, blocklist::HITS_TOTAL, &[], Some(1.0));
+
+            verify_all_histograms_have_buckets(metrics);
+        })
         .await
-        .unwrap();
-
-        let RData::A(addr) = response.answers[0].data else {
-            panic!("expected A record response");
-        };
-        assert_eq!(addr, A::new(192, 0, 2, 1));
-
-        // com. should be in the cache already and isn't on the test blocklists.
-        let response = retry_client_lookup(
-            &mut client,
-            Name::from_str("com.").unwrap(),
-            DNSClass::IN,
-            RecordType::NS,
-        )
-        .await
-        .unwrap();
-
-        let RData::NS(_addr) = &response.answers[0].data else {
-            panic!("expected NS record response");
-        };
-
-        &fetch_parse_check_metrics(&server.ports).await
-    };
-
-    verify_metric(metrics, blocklist::ENTRIES_TOTAL, &[], Some(6.0));
-    verify_metric(metrics, blocklist::BLOCKED_QUERIES_TOTAL, &[], Some(1.0));
-    verify_metric(metrics, blocklist::QUERIES_TOTAL, &[], Some(2.0));
-    verify_metric(metrics, blocklist::HITS_TOTAL, &[], Some(1.0));
-
-    verify_all_histograms_have_buckets(metrics);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[cfg(all(feature = "blocklist", feature = "metrics"))]
 async fn test_consulting_blocklist_metrics() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let server = TestServer::start("consulting_blocklist.toml");
-    let metrics = {
-        let mut client = create_local_client(&server.ports, None).await;
-        let response = retry_client_lookup(
-            &mut client,
-            Name::from_str("example.com.").unwrap(),
-            DNSClass::IN,
-            RecordType::A,
-        )
+            let server = TestServer::start("consulting_blocklist.toml");
+            let metrics = {
+                let mut client = create_local_client(&server.ports, None).await;
+                let response = retry_client_lookup(
+                    &mut client,
+                    Name::from_str("example.com.").unwrap(),
+                    DNSClass::IN,
+                    RecordType::A,
+                )
+                .await
+                .unwrap();
+
+                let RData::A(addr) = response.answers[0].data else {
+                    panic!("expected A record response");
+                };
+                assert!(addr != A::new(192, 0, 2, 1));
+
+                let response = retry_client_lookup(
+                    &mut client,
+                    Name::from_str("com.").unwrap(),
+                    DNSClass::IN,
+                    RecordType::NS,
+                )
+                .await
+                .unwrap();
+
+                let RData::NS(_addr) = &response.answers[0].data else {
+                    panic!("expected NS record response");
+                };
+
+                &fetch_parse_check_metrics(&server.ports).await
+            };
+
+            verify_metric(metrics, blocklist::ENTRIES_TOTAL, &[], Some(6.0));
+            verify_metric(metrics, blocklist::LOGGED_QUERIES_TOTAL, &[], Some(1.0));
+            verify_metric(metrics, blocklist::QUERIES_TOTAL, &[], Some(2.0));
+            verify_metric(metrics, blocklist::HITS_TOTAL, &[], Some(1.0));
+
+            verify_all_histograms_have_buckets(metrics);
+        })
         .await
-        .unwrap();
-
-        let RData::A(addr) = response.answers[0].data else {
-            panic!("expected A record response");
-        };
-        assert!(addr != A::new(192, 0, 2, 1));
-
-        let response = retry_client_lookup(
-            &mut client,
-            Name::from_str("com.").unwrap(),
-            DNSClass::IN,
-            RecordType::NS,
-        )
-        .await
-        .unwrap();
-
-        let RData::NS(_addr) = &response.answers[0].data else {
-            panic!("expected NS record response");
-        };
-
-        &fetch_parse_check_metrics(&server.ports).await
-    };
-
-    verify_metric(metrics, blocklist::ENTRIES_TOTAL, &[], Some(6.0));
-    verify_metric(metrics, blocklist::LOGGED_QUERIES_TOTAL, &[], Some(1.0));
-    verify_metric(metrics, blocklist::QUERIES_TOTAL, &[], Some(2.0));
-    verify_metric(metrics, blocklist::HITS_TOTAL, &[], Some(1.0));
-
-    verify_all_histograms_have_buckets(metrics);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[cfg(all(feature = "__dnssec", feature = "sqlite"))]
 async fn test_updates() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let server = TestServer::start("dnssec_with_update_2.toml");
-    let metrics = {
-        let rsa_key = include_bytes!("../../../tests/test-data/test_configs/dnssec/rsa_2048.pk8");
-        let verify_algo = Algorithm::RSASHA256;
-        let verify_key =
-            RsaSigningKey::from_pkcs8(&PrivatePkcs8KeyDer::from(rsa_key.to_vec()), verify_algo)
+            let server = TestServer::start("dnssec_with_update_2.toml");
+            let metrics = {
+                let rsa_key =
+                    include_bytes!("../../../tests/test-data/test_configs/dnssec/rsa_2048.pk8");
+                let verify_algo = Algorithm::RSASHA256;
+                let verify_key = RsaSigningKey::from_pkcs8(
+                    &PrivatePkcs8KeyDer::from(rsa_key.to_vec()),
+                    verify_algo,
+                )
                 .unwrap();
-        let mut trust_anchor = TrustAnchors::empty();
-        trust_anchor.insert(&verify_key.to_public_key().unwrap());
+                let mut trust_anchor = TrustAnchors::empty();
+                trust_anchor.insert(&verify_key.to_public_key().unwrap());
 
-        let origin: Name = Name::parse("example.com.", None).unwrap();
+                let origin: Name = Name::parse("example.com.", None).unwrap();
 
-        let secret_key = b"test_secret_key_for_metrics_tests".to_vec();
-        let signer = TSigner::new(
-            secret_key,
-            TsigAlgorithm::HmacSha256,
-            Name::from_str("update.example.com.").unwrap(),
-            300,
-        )
-        .unwrap();
+                let secret_key = b"test_secret_key_for_metrics_tests".to_vec();
+                let signer = TSigner::new(
+                    secret_key,
+                    TsigAlgorithm::HmacSha256,
+                    Name::from_str("update.example.com.").unwrap(),
+                    300,
+                )
+                .unwrap();
 
-        let client = create_local_client(&server.ports, Some(signer)).await;
-        let mut client = DnssecDnsHandle::with_trust_anchor(client, Arc::new(trust_anchor));
+                let client = create_local_client(&server.ports, Some(signer)).await;
+                let mut client = DnssecDnsHandle::with_trust_anchor(client, Arc::new(trust_anchor));
 
-        let rrset_create = Record::from_rdata(
-            Name::from_str("zzz.example.com").unwrap(),
-            3600,
-            RData::A(A::from(Ipv4Addr::LOCALHOST)),
-        );
-        client.create(rrset_create, origin.clone()).await.unwrap();
+                let rrset_create = Record::from_rdata(
+                    Name::from_str("zzz.example.com").unwrap(),
+                    3600,
+                    RData::A(A::from(Ipv4Addr::LOCALHOST)),
+                );
+                client.create(rrset_create, origin.clone()).await.unwrap();
 
-        let record_update = Record::from_rdata(
-            Name::from_str("zzz.example.com").unwrap(),
-            1800,
-            RData::A(A::from(Ipv4Addr::LOCALHOST)),
-        );
-        client
-            .append(record_update, origin.clone(), true)
-            .await
-            .unwrap();
+                let record_update = Record::from_rdata(
+                    Name::from_str("zzz.example.com").unwrap(),
+                    1800,
+                    RData::A(A::from(Ipv4Addr::LOCALHOST)),
+                );
+                client
+                    .append(record_update, origin.clone(), true)
+                    .await
+                    .unwrap();
 
-        let rrset_delete = Record::from_rdata(
-            Name::from_str("zzz.example.com").unwrap(),
-            3600,
-            RData::A(A::from(Ipv4Addr::LOCALHOST)),
-        );
-        client
-            .delete_rrset(rrset_delete, origin.clone())
-            .await
-            .unwrap();
+                let rrset_delete = Record::from_rdata(
+                    Name::from_str("zzz.example.com").unwrap(),
+                    3600,
+                    RData::A(A::from(Ipv4Addr::LOCALHOST)),
+                );
+                client
+                    .delete_rrset(rrset_delete, origin.clone())
+                    .await
+                    .unwrap();
 
-        &fetch_parse_check_metrics(&server.ports).await
-    };
+                &fetch_parse_check_metrics(&server.ports).await
+            };
 
-    verify_metric(
-        metrics,
-        REQUEST_OPERATIONS_TOTAL,
-        &[("operation", "update")],
-        Some(3f64),
-    );
-    // check updates lookups
-    verify_metric(
-        metrics,
-        ZONE_RECORDS_MODIFIED_TOTAL,
-        &[("store", "sqlite"), ("operation", "added")],
-        Some(1f64),
-    );
-    verify_metric(
-        metrics,
-        ZONE_RECORDS_MODIFIED_TOTAL,
-        &[("store", "sqlite"), ("operation", "deleted")],
-        Some(1f64),
-    );
-    verify_metric(
-        metrics,
-        ZONE_RECORDS_MODIFIED_TOTAL,
-        &[("store", "sqlite"), ("operation", "updated")],
-        Some(1f64),
-    );
+            verify_metric(
+                metrics,
+                REQUEST_OPERATIONS_TOTAL,
+                &[("operation", "update")],
+                Some(3f64),
+            );
+            // check updates lookups
+            verify_metric(
+                metrics,
+                ZONE_RECORDS_MODIFIED_TOTAL,
+                &[("store", "sqlite"), ("operation", "added")],
+                Some(1f64),
+            );
+            verify_metric(
+                metrics,
+                ZONE_RECORDS_MODIFIED_TOTAL,
+                &[("store", "sqlite"), ("operation", "deleted")],
+                Some(1f64),
+            );
+            verify_metric(
+                metrics,
+                ZONE_RECORDS_MODIFIED_TOTAL,
+                &[("store", "sqlite"), ("operation", "updated")],
+                Some(1f64),
+            );
 
-    verify_all_histograms_have_buckets(metrics);
+            verify_all_histograms_have_buckets(metrics);
 
-    // Clean up database.
-    drop(server);
-    let server_path = env::var("TDNS_WORKSPACE_ROOT").unwrap_or_else(|_| "..".to_owned());
-    let server_path = Path::new(&server_path);
-    let database =
-        server_path.join("tests/test-data/test_configs/example.com_dnssec_update_2.jrnl");
-    fs::remove_file(&database).expect("failed to cleanup after test");
+            // Clean up database.
+            drop(server);
+            let server_path = env::var("TDNS_WORKSPACE_ROOT").unwrap_or_else(|_| "..".to_owned());
+            let server_path = Path::new(&server_path);
+            let database =
+                server_path.join("tests/test-data/test_configs/example.com_dnssec_update_2.jrnl");
+            fs::remove_file(&database).expect("failed to cleanup after test");
+        })
+        .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[cfg(all(feature = "__tls", feature = "recursor", feature = "metrics"))]
 async fn test_opp_enc_metrics() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    // Note: we use 'example_recursor_opportunistic_enc_2' here to have a distinct state file
-    // path to not conflict with the `named_rfc_9539_tests.rs` smoke test.
-    let server = TestServer::start("example_recursor_opportunistic_enc_2.toml");
-    let metrics = &{
-        let mut client = create_local_client(&server.ports, None).await;
+            // Note: we use 'example_recursor_opportunistic_enc_2' here to have a distinct state file
+            // path to not conflict with the `named_rfc_9539_tests.rs` smoke test.
+            let server = TestServer::start("example_recursor_opportunistic_enc_2.toml");
+            let metrics = &{
+                let mut client = create_local_client(&server.ports, None).await;
 
-        // Note: this query is handled by a zone file, and not exercising the recursor.
-        // We make the query principally to have a mechanism to wait until the server
-        // finishes initialization.
-        let response = client
-            .query(
-                Name::from_str("localhost.").unwrap(),
-                DNSClass::IN,
-                RecordType::A,
-            )
-            .await
-            .unwrap();
-        let RData::A(addr) = response.answers[0].data else {
-            panic!("expected A record response");
-        };
-        assert_eq!(addr, A::new(127, 0, 0, 1));
+                // Note: this query is handled by a zone file, and not exercising the recursor.
+                // We make the query principally to have a mechanism to wait until the server
+                // finishes initialization.
+                let response = client
+                    .query(
+                        Name::from_str("localhost.").unwrap(),
+                        DNSClass::IN,
+                        RecordType::A,
+                    )
+                    .await
+                    .unwrap();
+                let RData::A(addr) = response.answers[0].data else {
+                    panic!("expected A record response");
+                };
+                assert_eq!(addr, A::new(127, 0, 0, 1));
 
-        fetch_parse_check_metrics(&server.ports).await
-    };
+                fetch_parse_check_metrics(&server.ports).await
+            };
 
-    let tls_protocol = [("protocol", "tls")];
-    // Note: we use `None` as the expected value for the following metrics because the probes
-    // are attempted as background tasks, and we can't reliably predict their state as an
-    // external observer. We only care that the metrics are present.
-    verify_metric(metrics, PROBE_ATTEMPTS_TOTAL, &tls_protocol, None);
-    verify_metric(metrics, PROBE_ERRORS_TOTAL, &tls_protocol, None);
-    verify_metric(metrics, PROBE_TIMEOUTS_TOTAL, &tls_protocol, None);
-    verify_metric(metrics, PROBE_SUCCESSES_TOTAL, &tls_protocol, None);
-    verify_metric(metrics, PROBE_DURATION_SECONDS, &tls_protocol, None);
-    // Note: unlike the other metrics, the budget is unlabelled and shared by all protocols.
-    verify_metric(metrics, PROBE_BUDGET_TOTAL, &[], None);
+            let tls_protocol = [("protocol", "tls")];
+            // Note: we use `None` as the expected value for the following metrics because the probes
+            // are attempted as background tasks, and we can't reliably predict their state as an
+            // external observer. We only care that the metrics are present.
+            verify_metric(metrics, PROBE_ATTEMPTS_TOTAL, &tls_protocol, None);
+            verify_metric(metrics, PROBE_ERRORS_TOTAL, &tls_protocol, None);
+            verify_metric(metrics, PROBE_TIMEOUTS_TOTAL, &tls_protocol, None);
+            verify_metric(metrics, PROBE_SUCCESSES_TOTAL, &tls_protocol, None);
+            verify_metric(metrics, PROBE_DURATION_SECONDS, &tls_protocol, None);
+            // Note: unlike the other metrics, the budget is unlabelled and shared by all protocols.
+            verify_metric(metrics, PROBE_BUDGET_TOTAL, &[], None);
 
-    verify_all_histograms_have_buckets(metrics);
+            verify_all_histograms_have_buckets(metrics);
 
-    drop(server);
-    fs::remove_file("metrics_opp_enc_state.toml").expect("failed to cleanup after test");
+            drop(server);
+            fs::remove_file("metrics_opp_enc_state.toml").expect("failed to cleanup after test");
+        })
+        .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[cfg(all(feature = "recursor", feature = "metrics"))]
 async fn test_recursor_metrics() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let server = TestServer::start("example_recursor.toml");
-    let metrics = &{
-        let mut client = create_local_client(&server.ports, None).await;
+            let server = TestServer::start("example_recursor.toml");
+            let metrics = &{
+                let mut client = create_local_client(&server.ports, None).await;
 
-        for _ in 0..2 {
-            let _ = client
-                .query(
-                    Name::from_str("example.com.").unwrap(),
-                    DNSClass::IN,
-                    RecordType::A,
-                )
-                .await;
-        }
+                for _ in 0..2 {
+                    let _ = client
+                        .query(
+                            Name::from_str("example.com.").unwrap(),
+                            DNSClass::IN,
+                            RecordType::A,
+                        )
+                        .await;
+                }
 
-        fetch_parse_check_metrics(&server.ports).await
-    };
+                fetch_parse_check_metrics(&server.ports).await
+            };
 
-    verify_metric(metrics, CACHE_MISS_TOTAL, &[], Some(1.0));
-    verify_metric(metrics, CACHE_HIT_TOTAL, &[], Some(1.0));
-    verify_metric(metrics, OUTGOING_QUERIES_TOTAL, &[], Some(3.0));
+            verify_metric(metrics, CACHE_MISS_TOTAL, &[], Some(1.0));
+            verify_metric(metrics, CACHE_HIT_TOTAL, &[], Some(1.0));
+            verify_metric(metrics, OUTGOING_QUERIES_TOTAL, &[], Some(3.0));
 
-    // Query processing time is not predictable, so we use `None` here and
-    // only verify the metrics exist, not what values the buckets contain.
-    verify_metric(metrics, CACHE_HIT_DURATION, &[], None);
-    verify_metric(metrics, CACHE_MISS_DURATION, &[], None);
+            // Query processing time is not predictable, so we use `None` here and
+            // only verify the metrics exist, not what values the buckets contain.
+            verify_metric(metrics, CACHE_HIT_DURATION, &[], None);
+            verify_metric(metrics, CACHE_MISS_DURATION, &[], None);
 
-    verify_all_histograms_have_buckets(metrics);
+            verify_all_histograms_have_buckets(metrics);
+        })
+        .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[cfg(all(feature = "recursor", feature = "__dnssec", feature = "metrics"))]
 async fn test_recursor_dnssec_metrics() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let server = TestServer::start("example_recursor_dnssec.toml");
-    let metrics = &{
-        let mut client = create_local_client(&server.ports, None).await;
+            let server = TestServer::start("example_recursor_dnssec.toml");
+            let metrics = &{
+                let mut client = create_local_client(&server.ports, None).await;
 
-        for _ in 0..2 {
-            let _ = client
-                .query(
-                    Name::from_str("example.com.").unwrap(),
-                    DNSClass::IN,
-                    RecordType::A,
-                )
-                .await;
-        }
+                for _ in 0..2 {
+                    let _ = client
+                        .query(
+                            Name::from_str("example.com.").unwrap(),
+                            DNSClass::IN,
+                            RecordType::A,
+                        )
+                        .await;
+                }
 
-        fetch_parse_check_metrics(&server.ports).await
-    };
+                fetch_parse_check_metrics(&server.ports).await
+            };
 
-    verify_metric(metrics, CACHE_MISS_TOTAL, &[], Some(6.0));
-    verify_metric(metrics, CACHE_HIT_TOTAL, &[], Some(2.0));
-    verify_metric(metrics, OUTGOING_QUERIES_TOTAL, &[], Some(8.0));
+            verify_metric(metrics, CACHE_MISS_TOTAL, &[], Some(6.0));
+            verify_metric(metrics, CACHE_HIT_TOTAL, &[], Some(2.0));
+            verify_metric(metrics, OUTGOING_QUERIES_TOTAL, &[], Some(8.0));
 
-    // Query processing time is not predictable, so we use `None` here and
-    // only verify the metrics exist, not what values the buckets contain.
-    verify_metric(metrics, CACHE_HIT_DURATION, &[], None);
-    verify_metric(metrics, CACHE_MISS_DURATION, &[], None);
+            // Query processing time is not predictable, so we use `None` here and
+            // only verify the metrics exist, not what values the buckets contain.
+            verify_metric(metrics, CACHE_HIT_DURATION, &[], None);
+            verify_metric(metrics, CACHE_MISS_DURATION, &[], None);
 
-    // When validating DNSSEC, we should also see DNSSEC-specific metrics.
-    verify_metric(metrics, SECURE_ANSWERS_TOTAL, &[], Some(3.0));
-    verify_metric(metrics, INSECURE_ANSWERS_TOTAL, &[], Some(0.0));
-    verify_metric(metrics, BOGUS_ANSWERS_TOTAL, &[], Some(0.0));
-    verify_metric(metrics, INDETERMINATE_ANSWERS_TOTAL, &[], Some(0.0));
+            // When validating DNSSEC, we should also see DNSSEC-specific metrics.
+            verify_metric(metrics, SECURE_ANSWERS_TOTAL, &[], Some(3.0));
+            verify_metric(metrics, INSECURE_ANSWERS_TOTAL, &[], Some(0.0));
+            verify_metric(metrics, BOGUS_ANSWERS_TOTAL, &[], Some(0.0));
+            verify_metric(metrics, INDETERMINATE_ANSWERS_TOTAL, &[], Some(0.0));
 
-    verify_all_histograms_have_buckets(metrics);
+            verify_all_histograms_have_buckets(metrics);
+        })
+        .await
 }
 
 async fn create_local_client(
@@ -719,7 +754,7 @@ async fn create_local_client(
             Client::from_sender(DnsMultiplexer::new(stream, sender).with_signer(signer))
         }
     };
-    tokio::spawn(bg);
+    tokio::task::spawn_local(bg);
     client
 }
 

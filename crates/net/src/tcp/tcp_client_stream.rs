@@ -77,7 +77,7 @@ impl<S: DnsTcpStream> TcpClientStream<S> {
         timeout: Option<Duration>,
         provider: P,
     ) -> (
-        impl Future<Output = Result<Self, NetError>> + Send + 'static,
+        impl Future<Output = Result<Self, NetError>> + 'static,
         BufDnsStreamHandle,
     ) {
         let (sender, outbound_messages) = BufDnsStreamHandle::new(peer_addr);
@@ -132,7 +132,7 @@ impl<S: DnsTcpStream> Stream for TcpClientStream<S> {
 #[cfg(feature = "tokio")]
 impl<T> DnsTcpStream for AsyncIoTokioAsStd<T>
 where
-    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + Sized + 'static,
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sized + 'static,
 {
     type Time = TokioTime;
 }
@@ -146,19 +146,31 @@ mod tests {
 
     use crate::runtime::TokioRuntimeProvider;
     use crate::tcp::tests::tcp_client_stream_test;
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_tcp_stream_ipv4() {
-        subscribe();
-        tcp_client_stream_test(IpAddr::V4(Ipv4Addr::LOCALHOST), TokioRuntimeProvider::new()).await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                tcp_client_stream_test(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    TokioRuntimeProvider::new(),
+                )
+                .await;
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_tcp_stream_ipv6() {
-        subscribe();
-        tcp_client_stream_test(
-            IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)),
-            TokioRuntimeProvider::new(),
-        )
-        .await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                tcp_client_stream_test(
+                    IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)),
+                    TokioRuntimeProvider::new(),
+                )
+                .await;
+            })
+            .await
     }
 }

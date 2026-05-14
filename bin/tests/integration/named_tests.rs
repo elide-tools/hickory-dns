@@ -21,56 +21,64 @@ use hickory_proto::rr::RData;
 use hickory_proto::rr::{DNSClass, Name, RecordType};
 use test_support::subscribe;
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_example_toml_startup() {
-    subscribe();
-    let provider = TokioRuntimeProvider::new();
-    let server = TestServer::start("example.toml");
-    let tcp_port = server.ports.get_v4(Protocol::Tcp);
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            let provider = TokioRuntimeProvider::new();
+            let server = TestServer::start("example.toml");
+            let tcp_port = server.ports.get_v4(Protocol::Tcp);
 
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
-    let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
-    let stream = future.await.expect("failed to create tcp stream");
-    let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
-    tokio::spawn(bg);
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
+            let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
+            let stream = future.await.expect("failed to create tcp stream");
+            let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
+            tokio::task::spawn_local(bg);
 
-    query_a(&mut client).await;
+            query_a(&mut client).await;
 
-    // just tests that multiple queries work
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
-    let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
-    let stream = future.await.expect("failed to create tcp stream");
-    let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
-    tokio::spawn(bg);
+            // just tests that multiple queries work
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
+            let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
+            let stream = future.await.expect("failed to create tcp stream");
+            let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
+            tokio::task::spawn_local(bg);
 
-    query_a(&mut client).await;
+            query_a(&mut client).await;
+        })
+        .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_ipv4_only_toml_startup() {
-    subscribe();
-    let provider = TokioRuntimeProvider::new();
-    let server = TestServer::start("ipv4_only.toml");
-    let tcp_port = server.ports.get_v4(Protocol::Tcp);
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            let provider = TokioRuntimeProvider::new();
+            let server = TestServer::start("ipv4_only.toml");
+            let tcp_port = server.ports.get_v4(Protocol::Tcp);
 
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
-    let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
-    let stream = future.await.expect("failed to create tcp stream");
-    let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
-    tokio::spawn(bg);
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
+            let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
+            let stream = future.await.expect("failed to create tcp stream");
+            let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
+            tokio::task::spawn_local(bg);
 
-    // ipv4 should succeed
-    query_a(&mut client).await;
+            // ipv4 should succeed
+            query_a(&mut client).await;
 
-    let addr = SocketAddr::from((Ipv6Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
-    let (future, _) = TcpClientStream::new(addr, None, None, provider.clone());
-    assert!(future.await.is_err());
-    //let (client, bg) = client.await.expect("client failed to connect");
-    //tokio::spawn(bg);
+            let addr = SocketAddr::from((Ipv6Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
+            let (future, _) = TcpClientStream::new(addr, None, None, provider.clone());
+            assert!(future.await.is_err());
+            //let (client, bg) = client.await.expect("client failed to connect");
+            //tokio::task::spawn_local(bg);
 
-    // ipv6 should fail
-    // FIXME: probably need to send something for proper test... maybe use JoinHandle in tokio 0.2
-    // assert!(client.await.is_err());
+            // ipv6 should fail
+            // FIXME: probably need to send something for proper test... maybe use JoinHandle in tokio 0.2
+            // assert!(client.await.is_err());
+        })
+        .await
 }
 
 // TODO: this is commented out b/c at least on macOS, ipv4 will route properly to ipv6 only
@@ -102,280 +110,316 @@ async fn test_ipv4_only_toml_startup() {
 //   })
 // }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_ipv4_and_ipv6_toml_startup() {
-    subscribe();
-    let provider = TokioRuntimeProvider::new();
-    let server = TestServer::start("ipv4_and_ipv6.toml");
-    let tcp_port = server.ports.get_v4(Protocol::Tcp);
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            let provider = TokioRuntimeProvider::new();
+            let server = TestServer::start("ipv4_and_ipv6.toml");
+            let tcp_port = server.ports.get_v4(Protocol::Tcp);
 
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
-    let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
-    let stream = future.await.expect("failed to create tcp stream");
-    let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
-    tokio::spawn(bg);
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
+            let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
+            let stream = future.await.expect("failed to create tcp stream");
+            let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
+            tokio::task::spawn_local(bg);
 
-    // ipv4 should succeed
-    query_a(&mut client).await;
+            // ipv4 should succeed
+            query_a(&mut client).await;
 
-    let tcp_port = server.ports.get_v6(Protocol::Tcp);
-    let addr = SocketAddr::from((Ipv6Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
-    let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
-    let stream = future.await.expect("failed to create tcp stream");
-    let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
-    tokio::spawn(bg);
+            let tcp_port = server.ports.get_v6(Protocol::Tcp);
+            let addr = SocketAddr::from((Ipv6Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
+            let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
+            let stream = future.await.expect("failed to create tcp stream");
+            let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
+            tokio::task::spawn_local(bg);
 
-    // ipv6 should succeed
-    query_a(&mut client).await;
+            // ipv6 should succeed
+            query_a(&mut client).await;
+        })
+        .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_nodata_where_name_exists() {
-    subscribe();
-    let provider = TokioRuntimeProvider::new();
-    let server = TestServer::start("example.toml");
-    let tcp_port = server.ports.get_v4(Protocol::Tcp);
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            let provider = TokioRuntimeProvider::new();
+            let server = TestServer::start("example.toml");
+            let tcp_port = server.ports.get_v4(Protocol::Tcp);
 
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
-    let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
-    let stream = future.await.expect("failed to create tcp stream");
-    let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
-    tokio::spawn(bg);
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
+            let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
+            let stream = future.await.expect("failed to create tcp stream");
+            let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
+            tokio::task::spawn_local(bg);
 
-    let msg = client
-        .query(
-            Name::from_str("www.example.com.").unwrap(),
-            DNSClass::IN,
-            RecordType::SRV,
-        )
+            let msg = client
+                .query(
+                    Name::from_str("www.example.com.").unwrap(),
+                    DNSClass::IN,
+                    RecordType::SRV,
+                )
+                .await
+                .unwrap();
+            assert_eq!(msg.metadata.response_code, ResponseCode::NoError);
+            assert!(msg.answers.is_empty());
+        })
         .await
-        .unwrap();
-    assert_eq!(msg.metadata.response_code, ResponseCode::NoError);
-    assert!(msg.answers.is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_nxdomain_where_no_name_exists() {
-    subscribe();
-    let provider = TokioRuntimeProvider::new();
-    let server = TestServer::start("example.toml");
-    let tcp_port = server.ports.get_v4(Protocol::Tcp);
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            let provider = TokioRuntimeProvider::new();
+            let server = TestServer::start("example.toml");
+            let tcp_port = server.ports.get_v4(Protocol::Tcp);
 
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
-    let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
-    let stream = future.await.expect("failed to create tcp stream");
-    let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
-    tokio::spawn(bg);
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
+            let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
+            let stream = future.await.expect("failed to create tcp stream");
+            let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
+            tokio::task::spawn_local(bg);
 
-    let msg = client
-        .query(
-            Name::from_str("nxdomain.example.com.").unwrap(),
-            DNSClass::IN,
-            RecordType::SRV,
-        )
+            let msg = client
+                .query(
+                    Name::from_str("nxdomain.example.com.").unwrap(),
+                    DNSClass::IN,
+                    RecordType::SRV,
+                )
+                .await
+                .unwrap();
+            assert_eq!(msg.metadata.response_code, ResponseCode::NXDomain);
+            assert!(msg.answers.is_empty());
+        })
         .await
-        .unwrap();
-    assert_eq!(msg.metadata.response_code, ResponseCode::NXDomain);
-    assert!(msg.answers.is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_server_continues_on_bad_data_udp() {
-    subscribe();
-    let provider = TokioRuntimeProvider::new();
-    let server = TestServer::start("example.toml");
-    let udp_port = server.ports.get_v4(Protocol::Udp);
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            let provider = TokioRuntimeProvider::new();
+            let server = TestServer::start("example.toml");
+            let udp_port = server.ports.get_v4(Protocol::Udp);
 
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, udp_port.expect("no udp_port")));
-    let stream = UdpClientStream::builder(addr, provider.clone()).build();
-    let (mut client, bg) = Client::<TokioRuntimeProvider>::from_sender(stream);
-    tokio::spawn(bg);
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, udp_port.expect("no udp_port")));
+            let stream = UdpClientStream::builder(addr, provider.clone()).build();
+            let (mut client, bg) = Client::<TokioRuntimeProvider>::from_sender(stream);
+            tokio::task::spawn_local(bg);
 
-    query_a(&mut client).await;
+            query_a(&mut client).await;
 
-    // Send a bad packet, this should get rejected by the server
-    let raw_socket = UdpSocket::bind(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0))
-        .expect("couldn't bind raw");
+            // Send a bad packet, this should get rejected by the server
+            let raw_socket = UdpSocket::bind(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0))
+                .expect("couldn't bind raw");
 
-    raw_socket
-        .send_to(b"0xDEADBEEF", addr)
-        .expect("raw send failed");
+            raw_socket
+                .send_to(b"0xDEADBEEF", addr)
+                .expect("raw send failed");
 
-    // just tests that multiple queries work
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, udp_port.expect("no udp_port")));
-    let stream = UdpClientStream::builder(addr, provider).build();
-    let (mut client, bg) = Client::<TokioRuntimeProvider>::from_sender(stream);
-    tokio::spawn(bg);
+            // just tests that multiple queries work
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, udp_port.expect("no udp_port")));
+            let stream = UdpClientStream::builder(addr, provider).build();
+            let (mut client, bg) = Client::<TokioRuntimeProvider>::from_sender(stream);
+            tokio::task::spawn_local(bg);
 
-    query_a(&mut client).await;
+            query_a(&mut client).await;
+        })
+        .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_server_continues_on_bad_data_tcp() {
-    subscribe();
-    let provider = TokioRuntimeProvider::new();
-    let server = TestServer::start("example.toml");
-    let tcp_port = server.ports.get_v4(Protocol::Tcp);
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            let provider = TokioRuntimeProvider::new();
+            let server = TestServer::start("example.toml");
+            let tcp_port = server.ports.get_v4(Protocol::Tcp);
 
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
-    let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
-    let stream = future.await.expect("failed to create tcp stream");
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
+            let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
+            let stream = future.await.expect("failed to create tcp stream");
 
-    let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
-    tokio::spawn(bg);
+            let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
+            tokio::task::spawn_local(bg);
 
-    query_a(&mut client).await;
+            query_a(&mut client).await;
 
-    // Send a bad packet, this should get rejected by the server
-    let mut raw_socket = TcpStream::connect(addr).expect("couldn't bind raw");
+            // Send a bad packet, this should get rejected by the server
+            let mut raw_socket = TcpStream::connect(addr).expect("couldn't bind raw");
 
-    raw_socket
-        .write_all(b"0xDEADBEEF")
-        .expect("raw send failed");
+            raw_socket
+                .write_all(b"0xDEADBEEF")
+                .expect("raw send failed");
 
-    // just tests that multiple queries work
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
-    let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
-    let stream = future.await.expect("failed to create tcp stream");
-    let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
-    tokio::spawn(bg);
+            // just tests that multiple queries work
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
+            let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
+            let stream = future.await.expect("failed to create tcp stream");
+            let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
+            tokio::task::spawn_local(bg);
 
-    query_a(&mut client).await;
+            query_a(&mut client).await;
+        })
+        .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[cfg(feature = "resolver")]
 async fn test_forward() {
-    use crate::server_harness::query_message;
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            use crate::server_harness::query_message;
 
-    subscribe();
-    let provider = TokioRuntimeProvider::new();
-    let server = TestServer::start("example_forwarder.toml");
-    let tcp_port = server.ports.get_v4(Protocol::Tcp);
+            subscribe();
+            let provider = TokioRuntimeProvider::new();
+            let server = TestServer::start("example_forwarder.toml");
+            let tcp_port = server.ports.get_v4(Protocol::Tcp);
 
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
-    let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
-    let stream = future.await.expect("failed to create tcp stream");
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
+            let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
+            let stream = future.await.expect("failed to create tcp stream");
 
-    let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
-    tokio::spawn(bg);
+            let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
+            tokio::task::spawn_local(bg);
 
-    let response = query_message(
-        &mut client,
-        Name::from_str("www.example.com.").unwrap(),
-        RecordType::A,
-    )
-    .await
-    .unwrap();
+            let response = query_message(
+                &mut client,
+                Name::from_str("www.example.com.").unwrap(),
+                RecordType::A,
+            )
+            .await
+            .unwrap();
 
-    assert!(
-        response
-            .answers
-            .iter()
-            .any(|record| matches!(record.data, RData::A(_)))
-    );
+            assert!(
+                response
+                    .answers
+                    .iter()
+                    .any(|record| matches!(record.data, RData::A(_)))
+            );
 
-    // just tests that multiple queries work
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
-    let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
-    let stream = future.await.expect("failed to create tcp stream");
+            // just tests that multiple queries work
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
+            let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
+            let stream = future.await.expect("failed to create tcp stream");
 
-    let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
-    tokio::spawn(bg);
+            let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
+            tokio::task::spawn_local(bg);
 
-    let response = query_message(
-        &mut client,
-        Name::from_str("www.example.com.").unwrap(),
-        RecordType::A,
-    )
-    .await
-    .unwrap();
-    assert!(
-        response
-            .answers
-            .iter()
-            .any(|record| matches!(record.data, RData::A(_)))
-    );
-    assert!(!response.metadata.authoritative);
+            let response = query_message(
+                &mut client,
+                Name::from_str("www.example.com.").unwrap(),
+                RecordType::A,
+            )
+            .await
+            .unwrap();
+            assert!(
+                response
+                    .answers
+                    .iter()
+                    .any(|record| matches!(record.data, RData::A(_)))
+            );
+            assert!(!response.metadata.authoritative);
+        })
+        .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_allow_networks_toml_startup() {
-    subscribe();
-    let provider = TokioRuntimeProvider::new();
-    let server = TestServer::start("example_allow_networks.toml");
-    let tcp_port = server.ports.get_v4(Protocol::Tcp);
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            let provider = TokioRuntimeProvider::new();
+            let server = TestServer::start("example_allow_networks.toml");
+            let tcp_port = server.ports.get_v4(Protocol::Tcp);
 
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
-    let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
-    let stream = future.await.expect("failed to create tcp stream");
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
+            let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
+            let stream = future.await.expect("failed to create tcp stream");
 
-    let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
-    tokio::spawn(bg);
-    // ipv4 should succeed
-    query_a(&mut client).await;
+            let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
+            tokio::task::spawn_local(bg);
+            // ipv4 should succeed
+            query_a(&mut client).await;
 
-    let tcp_port = server.ports.get_v6(Protocol::Tcp);
-    let addr = SocketAddr::from((Ipv6Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
-    let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
-    let stream = future.await.expect("failed to create tcp stream");
-    let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
-    tokio::spawn(bg);
+            let tcp_port = server.ports.get_v6(Protocol::Tcp);
+            let addr = SocketAddr::from((Ipv6Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
+            let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
+            let stream = future.await.expect("failed to create tcp stream");
+            let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
+            tokio::task::spawn_local(bg);
 
-    // ipv6 should succeed
-    query_a(&mut client).await;
+            // ipv6 should succeed
+            query_a(&mut client).await;
+        })
+        .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_deny_networks_toml_startup() {
-    subscribe();
-    let provider = TokioRuntimeProvider::new();
-    let server = TestServer::start("example_deny_networks.toml");
-    let tcp_port = server.ports.get_v4(Protocol::Tcp);
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            let provider = TokioRuntimeProvider::new();
+            let server = TestServer::start("example_deny_networks.toml");
+            let tcp_port = server.ports.get_v4(Protocol::Tcp);
 
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
-    let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
-    let stream = future.await.expect("failed to create tcp stream");
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
+            let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
+            let stream = future.await.expect("failed to create tcp stream");
 
-    let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
-    tokio::spawn(bg);
-    // ipv4 should be refused
-    query_a_refused(&mut client).await;
+            let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
+            tokio::task::spawn_local(bg);
+            // ipv4 should be refused
+            query_a_refused(&mut client).await;
 
-    let tcp_port = server.ports.get_v6(Protocol::Tcp);
-    let addr = SocketAddr::from((Ipv6Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
-    let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
-    let stream = future.await.expect("failed to create tcp stream");
-    let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
-    tokio::spawn(bg);
+            let tcp_port = server.ports.get_v6(Protocol::Tcp);
+            let addr = SocketAddr::from((Ipv6Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
+            let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
+            let stream = future.await.expect("failed to create tcp stream");
+            let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
+            tokio::task::spawn_local(bg);
 
-    // ipv6 should be refused
-    query_a_refused(&mut client).await;
+            // ipv6 should be refused
+            query_a_refused(&mut client).await;
+        })
+        .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_deny_allow_networks_toml_startup() {
-    subscribe();
-    let provider = TokioRuntimeProvider::new();
-    let server = TestServer::start("example_deny_allow_networks.toml");
-    let tcp_port = server.ports.get_v4(Protocol::Tcp);
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+            let provider = TokioRuntimeProvider::new();
+            let server = TestServer::start("example_deny_allow_networks.toml");
+            let tcp_port = server.ports.get_v4(Protocol::Tcp);
 
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
-    let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
-    let stream = future.await.expect("failed to create tcp stream");
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
+            let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
+            let stream = future.await.expect("failed to create tcp stream");
 
-    let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
-    tokio::spawn(bg);
-    // ipv4 should succeed
-    query_a(&mut client).await;
+            let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
+            tokio::task::spawn_local(bg);
+            // ipv4 should succeed
+            query_a(&mut client).await;
 
-    let tcp_port = server.ports.get_v6(Protocol::Tcp);
-    let addr = SocketAddr::from((Ipv6Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
-    let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
-    let stream = future.await.expect("failed to create tcp stream");
-    let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
-    tokio::spawn(bg);
+            let tcp_port = server.ports.get_v6(Protocol::Tcp);
+            let addr = SocketAddr::from((Ipv6Addr::LOCALHOST, tcp_port.expect("no tcp_port")));
+            let (future, sender) = TcpClientStream::new(addr, None, None, provider.clone());
+            let stream = future.await.expect("failed to create tcp stream");
+            let (mut client, bg) = Client::<TokioRuntimeProvider>::new(stream, sender);
+            tokio::task::spawn_local(bg);
 
-    // ipv6 should be refused
-    query_a_refused(&mut client).await;
+            // ipv6 should be refused
+            query_a_refused(&mut client).await;
+        })
+        .await
 }

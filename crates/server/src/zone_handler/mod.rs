@@ -43,8 +43,8 @@ pub use self::catalog::Catalog;
 pub use self::message_response::{MessageResponse, MessageResponseBuilder};
 
 /// ZoneHandler implementations can be used with a `Catalog`
-#[async_trait::async_trait]
-pub trait ZoneHandler: Send + Sync {
+#[async_trait::async_trait(?Send)]
+pub trait ZoneHandler {
     /// What type is this zone
     fn zone_type(&self) -> ZoneType;
 
@@ -211,7 +211,7 @@ pub trait ZoneHandler: Send + Sync {
 
 /// Extension to ZoneHandler to allow for DNSSEC features
 #[cfg(feature = "__dnssec")]
-#[async_trait::async_trait]
+#[async_trait::async_trait(?Send)]
 pub trait DnssecZoneHandler: ZoneHandler {
     /// Add Signer
     async fn add_zone_signing_key(&self, signer: DnssecSigner) -> DnsSecResult<()>;

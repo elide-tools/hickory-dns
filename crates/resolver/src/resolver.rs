@@ -15,7 +15,7 @@ use std::task::{Context, Poll};
 
 use futures_util::{
     FutureExt, Stream,
-    future::{self, BoxFuture},
+    future::{self, LocalBoxFuture},
     lock::Mutex as AsyncMutex,
 };
 use tracing::debug;
@@ -168,7 +168,7 @@ impl<R: ConnectionProvider> Resolver<R> {
         options: DnsRequestOptions,
     ) -> Result<L, NetError>
     where
-        L: From<Lookup> + Send + Sync + 'static,
+        L: From<Lookup> + 'static,
     {
         let names = self.build_names(name);
         LookupFuture::lookup_with_hosts(
@@ -384,7 +384,7 @@ enum LookupEither<P: ConnectionProvider> {
 }
 
 impl<P: ConnectionProvider> DnsHandle for LookupEither<P> {
-    type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, NetError>> + Send>>;
+    type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, NetError>>>>;
     type Runtime = P::RuntimeProvider;
 
     fn is_verifying_dnssec(&self) -> bool {
@@ -587,7 +587,7 @@ where
     names: Vec<Name>,
     record_type: RecordType,
     options: DnsRequestOptions,
-    query: BoxFuture<'static, Result<Lookup, NetError>>,
+    query: LocalBoxFuture<'static, Result<Lookup, NetError>>,
 }
 
 impl<C> LookupFuture<C>
@@ -643,12 +643,12 @@ where
                 let query = Query::new(name, record_type);
 
                 if let Some(lookup) = hosts.lookup_static_host(&query) {
-                    future::ok(lookup).boxed()
+                    future::ok(lookup).boxed_local()
                 } else {
-                    client_cache.lookup(query, options).boxed()
+                    client_cache.lookup(query, options).boxed_local()
                 }
             }
-            Err(err) => future::err(err).boxed(),
+            Err(err) => future::err(err).boxed_local(),
         };
 
         Self {
@@ -694,7 +694,7 @@ where
                     self.query = self
                         .client_cache
                         .lookup(Query::new(name, record_type), options)
-                        .boxed();
+                        .boxed_local();
                     // Continue looping with the new query. It will be polled
                     // on the next iteration of the loop.
                     continue;
@@ -769,53 +769,35 @@ pub(crate) mod testing {
         );
     }
 
-    /// Test IP lookup from IP literals across threads.
+    /// Test IP lookup from IP literals (single-threaded variant).
+    ///
+    /// The compio fork removes `Send`/`Sync` bounds on `Resolver`, so the
+    /// original cross-thread test no longer applies. We keep the test name
+    /// stable but run the resolver sequentially.
     pub(crate) fn ip_lookup_across_threads_test(handle: TokioRuntimeProvider) {
-        // Test ensuring that running the background task on a separate
-        // executor in a separate thread from the futures returned by the
-        // Resolver works correctly.
-        use std::thread;
         let resolver = Resolver::builder_with_config(ResolverConfig::udp_and_tcp(&GOOGLE), handle)
             .build()
             .unwrap();
 
-        let resolver_one = resolver.clone();
-        let resolver_two = resolver;
+        let exec = Runtime::new().unwrap();
 
-        let test_fn = |resolver: Resolver<TokioRuntimeProvider>| {
-            let exec = Runtime::new().unwrap();
+        let response = exec
+            .block_on(resolver.lookup_ip("10.1.0.2"))
+            .expect("failed to run lookup");
+        assert_eq!(
+            Some(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2))),
+            response.iter().next()
+        );
 
-            let response = exec
-                .block_on(resolver.lookup_ip("10.1.0.2"))
-                .expect("failed to run lookup");
-
-            assert_eq!(
-                Some(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2))),
-                response.iter().next()
-            );
-
-            let response = exec
-                .block_on(resolver.lookup_ip("2606:2800:21f:cb07:6820:80da:af6b:8b2c"))
-                .expect("failed to run lookup");
-
-            assert_eq!(
-                Some(IpAddr::V6(Ipv6Addr::new(
-                    0x2606, 0x2800, 0x21f, 0xcb07, 0x6820, 0x80da, 0xaf6b, 0x8b2c,
-                ))),
-                response.iter().next()
-            );
-        };
-
-        let thread_one = thread::spawn(move || {
-            test_fn(resolver_one);
-        });
-
-        let thread_two = thread::spawn(move || {
-            test_fn(resolver_two);
-        });
-
-        thread_one.join().expect("thread_one failed");
-        thread_two.join().expect("thread_two failed");
+        let response = exec
+            .block_on(resolver.lookup_ip("2606:2800:21f:cb07:6820:80da:af6b:8b2c"))
+            .expect("failed to run lookup");
+        assert_eq!(
+            Some(IpAddr::V6(Ipv6Addr::new(
+                0x2606, 0x2800, 0x21f, 0xcb07, 0x6820, 0x80da, 0xaf6b, 0x8b2c,
+            ))),
+            response.iter().next()
+        );
     }
 
     /// Test IP lookup from URLs with DNSSEC validation.
@@ -1230,7 +1212,6 @@ mod tests {
     use super::*;
     use crate::config::{CLOUDFLARE, GOOGLE, ResolverConfig, ResolverOpts};
     use crate::net::DnsError;
-    use crate::net::xfer::DnsExchange;
     use crate::proto::op::{DnsRequest, DnsResponse, Message};
     use crate::proto::rr::rdata::A;
 
@@ -1249,33 +1230,40 @@ mod tests {
         assert!(is_send_t::<ResolverOpts>());
         assert!(is_sync_t::<ResolverOpts>());
 
-        assert!(is_send_t::<Resolver<TokioRuntimeProvider>>());
-        assert!(is_sync_t::<Resolver<TokioRuntimeProvider>>());
-
         assert!(is_send_t::<DnsRequest>());
-        assert!(is_send_t::<LookupIpFuture<DnsExchange<TokioRuntimeProvider>>>());
-        assert!(is_send_t::<LookupFuture<DnsExchange<TokioRuntimeProvider>>>());
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_lookup_google() {
-        subscribe();
-        let handle = TokioRuntimeProvider::default();
-        lookup_test(ResolverConfig::udp_and_tcp(&GOOGLE), handle).await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let handle = TokioRuntimeProvider::default();
+                lookup_test(ResolverConfig::udp_and_tcp(&GOOGLE), handle).await;
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_lookup_cloudflare() {
-        subscribe();
-        let handle = TokioRuntimeProvider::default();
-        lookup_test(ResolverConfig::udp_and_tcp(&CLOUDFLARE), handle).await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let handle = TokioRuntimeProvider::default();
+                lookup_test(ResolverConfig::udp_and_tcp(&CLOUDFLARE), handle).await;
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_ip_lookup() {
-        subscribe();
-        let handle = TokioRuntimeProvider::default();
-        ip_lookup_test(handle).await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let handle = TokioRuntimeProvider::default();
+                ip_lookup_test(handle).await;
+            })
+            .await
     }
 
     #[test]
@@ -1285,119 +1273,179 @@ mod tests {
         ip_lookup_across_threads_test(handle);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     #[cfg(feature = "__dnssec")]
     #[ignore = "flaky test against internet server"]
     async fn test_sec_lookup() {
-        subscribe();
-        let handle = TokioRuntimeProvider::default();
-        sec_lookup_test(handle).await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let handle = TokioRuntimeProvider::default();
+                sec_lookup_test(handle).await;
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     #[cfg(feature = "__dnssec")]
     #[ignore = "flaky test against internet server"]
     async fn test_sec_lookup_fails() {
-        subscribe();
-        let handle = TokioRuntimeProvider::default();
-        sec_lookup_fails_test(handle).await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let handle = TokioRuntimeProvider::default();
+                sec_lookup_fails_test(handle).await;
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     #[ignore]
     #[cfg(any(unix, target_os = "windows"))]
     #[cfg(feature = "system-config")]
     async fn test_system_lookup() {
-        subscribe();
-        let handle = TokioRuntimeProvider::default();
-        system_lookup_test(handle).await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let handle = TokioRuntimeProvider::default();
+                system_lookup_test(handle).await;
+            })
+            .await
     }
 
     // these appear to not work on CI, test on macos with `10.1.0.104  a.com`
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     #[ignore]
     #[cfg(all(unix, feature = "system-config"))]
     async fn test_hosts_lookup() {
-        subscribe();
-        let handle = TokioRuntimeProvider::default();
-        hosts_lookup_test(handle).await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let handle = TokioRuntimeProvider::default();
+                hosts_lookup_test(handle).await;
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_fqdn() {
-        subscribe();
-        let handle = TokioRuntimeProvider::default();
-        fqdn_test(handle).await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let handle = TokioRuntimeProvider::default();
+                fqdn_test(handle).await;
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_ndots() {
-        subscribe();
-        let handle = TokioRuntimeProvider::default();
-        ndots_test(handle).await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let handle = TokioRuntimeProvider::default();
+                ndots_test(handle).await;
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_large_ndots() {
-        subscribe();
-        let handle = TokioRuntimeProvider::default();
-        large_ndots_test(handle).await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let handle = TokioRuntimeProvider::default();
+                large_ndots_test(handle).await;
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_domain_search() {
-        subscribe();
-        let handle = TokioRuntimeProvider::default();
-        domain_search_test(handle).await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let handle = TokioRuntimeProvider::default();
+                domain_search_test(handle).await;
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_search_list() {
-        subscribe();
-        let handle = TokioRuntimeProvider::default();
-        search_list_test(handle).await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let handle = TokioRuntimeProvider::default();
+                search_list_test(handle).await;
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_idna() {
-        subscribe();
-        let handle = TokioRuntimeProvider::default();
-        idna_test(handle).await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let handle = TokioRuntimeProvider::default();
+                idna_test(handle).await;
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_localhost_ipv4() {
-        subscribe();
-        let handle = TokioRuntimeProvider::default();
-        localhost_ipv4_test(handle).await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let handle = TokioRuntimeProvider::default();
+                localhost_ipv4_test(handle).await;
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_localhost_ipv6() {
-        subscribe();
-        let handle = TokioRuntimeProvider::default();
-        localhost_ipv6_test(handle).await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let handle = TokioRuntimeProvider::default();
+                localhost_ipv6_test(handle).await;
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_search_ipv4_large_ndots() {
-        subscribe();
-        let handle = TokioRuntimeProvider::default();
-        search_ipv4_large_ndots_test(handle).await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let handle = TokioRuntimeProvider::default();
+                search_ipv4_large_ndots_test(handle).await;
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_search_ipv6_large_ndots() {
-        subscribe();
-        let handle = TokioRuntimeProvider::default();
-        search_ipv6_large_ndots_test(handle).await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let handle = TokioRuntimeProvider::default();
+                search_ipv6_large_ndots_test(handle).await;
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_search_ipv6_name_parse_fails() {
-        subscribe();
-        let handle = TokioRuntimeProvider::default();
-        search_ipv6_name_parse_fails_test(handle).await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let handle = TokioRuntimeProvider::default();
+                search_ipv6_name_parse_fails_test(handle).await;
+            })
+            .await
     }
 
     #[test]
@@ -1453,94 +1501,114 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_lookup() {
-        assert_eq!(
-            LookupFuture::lookup(
-                vec![Name::root()],
-                RecordType::A,
-                DnsRequestOptions::default(),
-                CachingClient::new(0, mock(vec![v4_message()]), false),
-            )
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                assert_eq!(
+                    LookupFuture::lookup(
+                        vec![Name::root()],
+                        RecordType::A,
+                        DnsRequestOptions::default(),
+                        CachingClient::new(0, mock(vec![v4_message()]), false),
+                    )
+                    .await
+                    .unwrap()
+                    .answers()
+                    .iter()
+                    .map(|r| r.data.ip_addr().unwrap())
+                    .collect::<Vec<IpAddr>>(),
+                    vec![Ipv4Addr::LOCALHOST]
+                );
+            })
             .await
-            .unwrap()
-            .answers()
-            .iter()
-            .map(|r| r.data.ip_addr().unwrap())
-            .collect::<Vec<IpAddr>>(),
-            vec![Ipv4Addr::LOCALHOST]
-        );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_lookup_slice() {
-        assert_eq!(
-            LookupFuture::lookup(
-                vec![Name::root()],
-                RecordType::A,
-                DnsRequestOptions::default(),
-                CachingClient::new(0, mock(vec![v4_message()]), false),
-            )
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                assert_eq!(
+                    LookupFuture::lookup(
+                        vec![Name::root()],
+                        RecordType::A,
+                        DnsRequestOptions::default(),
+                        CachingClient::new(0, mock(vec![v4_message()]), false),
+                    )
+                    .await
+                    .unwrap()
+                    .answers()[0]
+                        .data
+                        .ip_addr()
+                        .unwrap(),
+                    Ipv4Addr::LOCALHOST
+                );
+            })
             .await
-            .unwrap()
-            .answers()[0]
-                .data
-                .ip_addr()
-                .unwrap(),
-            Ipv4Addr::LOCALHOST
-        );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_lookup_into_iter() {
-        assert_eq!(
-            LookupFuture::lookup(
-                vec![Name::root()],
-                RecordType::A,
-                DnsRequestOptions::default(),
-                CachingClient::new(0, mock(vec![v4_message()]), false),
-            )
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                assert_eq!(
+                    LookupFuture::lookup(
+                        vec![Name::root()],
+                        RecordType::A,
+                        DnsRequestOptions::default(),
+                        CachingClient::new(0, mock(vec![v4_message()]), false),
+                    )
+                    .await
+                    .unwrap()
+                    .answers()
+                    .iter()
+                    .map(|r| r.data.ip_addr().unwrap())
+                    .collect::<Vec<IpAddr>>(),
+                    vec![Ipv4Addr::LOCALHOST]
+                );
+            })
             .await
-            .unwrap()
-            .answers()
-            .iter()
-            .map(|r| r.data.ip_addr().unwrap())
-            .collect::<Vec<IpAddr>>(),
-            vec![Ipv4Addr::LOCALHOST]
-        );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_error() {
-        assert!(
-            LookupFuture::lookup(
-                vec![Name::root()],
-                RecordType::A,
-                DnsRequestOptions::default(),
-                CachingClient::new(0, mock(vec![error()]), false),
-            )
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                assert!(
+                    LookupFuture::lookup(
+                        vec![Name::root()],
+                        RecordType::A,
+                        DnsRequestOptions::default(),
+                        CachingClient::new(0, mock(vec![error()]), false),
+                    )
+                    .await
+                    .is_err()
+                );
+            })
             .await
-            .is_err()
-        );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_empty_no_response() {
-        let error = LookupFuture::lookup(
-            vec![Name::root()],
-            RecordType::A,
-            DnsRequestOptions::default(),
-            CachingClient::new(0, mock(vec![empty()]), false),
-        )
-        .await
-        .expect_err("this should have been a NoRecordsFound");
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let error = LookupFuture::lookup(
+                    vec![Name::root()],
+                    RecordType::A,
+                    DnsRequestOptions::default(),
+                    CachingClient::new(0, mock(vec![empty()]), false),
+                )
+                .await
+                .expect_err("this should have been a NoRecordsFound");
 
-        let NetError::Dns(DnsError::NoRecordsFound(no_records)) = error else {
-            panic!("wrong error received");
-        };
+                let NetError::Dns(DnsError::NoRecordsFound(no_records)) = error else {
+                    panic!("wrong error received");
+                };
 
-        assert_eq!(*no_records.query, Query::new(Name::root(), RecordType::A));
-        assert_eq!(no_records.negative_ttl, None);
+                assert_eq!(*no_records.query, Query::new(Name::root(), RecordType::A));
+                assert_eq!(no_records.negative_ttl, None);
+            })
+            .await
     }
 
     #[derive(Clone)]
@@ -1549,7 +1617,7 @@ mod tests {
     }
 
     impl DnsHandle for MockDnsHandle {
-        type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, NetError>> + Send>>;
+        type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, NetError>>>>;
         type Runtime = TokioRuntimeProvider;
 
         fn send(&self, _: DnsRequest) -> Self::Response {

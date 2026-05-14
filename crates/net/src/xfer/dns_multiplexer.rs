@@ -17,7 +17,7 @@ use std::collections::{HashMap, hash_map::Entry};
 use futures_channel::mpsc;
 use futures_util::{
     FutureExt,
-    future::BoxFuture,
+    future::LocalBoxFuture,
     stream::{Stream, StreamExt},
 };
 use rand::RngExt;
@@ -35,7 +35,7 @@ struct ActiveRequest {
     // the completion is the channel for a response to the original request
     completion: mpsc::Sender<Result<DnsResponse, NetError>>,
     request_id: u16,
-    timeout: BoxFuture<'static, ()>,
+    timeout: LocalBoxFuture<'static, ()>,
     #[cfg(feature = "__dnssec")]
     verifier: Option<TSigVerifier>,
 }
@@ -44,7 +44,7 @@ impl ActiveRequest {
     fn new(
         completion: mpsc::Sender<Result<DnsResponse, NetError>>,
         request_id: u16,
-        timeout: BoxFuture<'static, ()>,
+        timeout: LocalBoxFuture<'static, ()>,
         #[cfg(feature = "__dnssec")] verifier: Option<TSigVerifier>,
     ) -> Self {
         Self {
@@ -575,56 +575,68 @@ mod test {
         )
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_multiplexer_a() {
-        subscribe();
-        let (query, answer) = a_query_answer();
-        let mut multiplexer = get_mocked_multiplexer(answer).await;
-        let response = multiplexer.send_message(query);
-        let response = tokio::select! {
-            _ = multiplexer.next() => {
-                // polling multiplexer to make it run
-                panic!("should never end")
-            },
-            r = response.try_collect::<Vec<_>>() => r.unwrap(),
-        };
-        assert_eq!(response.len(), 1);
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let (query, answer) = a_query_answer();
+                let mut multiplexer = get_mocked_multiplexer(answer).await;
+                let response = multiplexer.send_message(query);
+                let response = tokio::select! {
+                    _ = multiplexer.next() => {
+                        // polling multiplexer to make it run
+                        panic!("should never end")
+                    },
+                    r = response.try_collect::<Vec<_>>() => r.unwrap(),
+                };
+                assert_eq!(response.len(), 1);
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_multiplexer_axfr() {
-        subscribe();
-        let (query, answer) = axfr_query_answer();
-        let mut multiplexer = get_mocked_multiplexer(answer).await;
-        let response = multiplexer.send_message(query);
-        let response = tokio::select! {
-            _ = multiplexer.next() => {
-                // polling multiplexer to make it run
-                panic!("should never end")
-            },
-            r = response.try_collect::<Vec<_>>() => r.unwrap(),
-        };
-        assert_eq!(response.len(), 1);
-        assert_eq!(response[0].answers.len(), axfr_response().len());
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let (query, answer) = axfr_query_answer();
+                let mut multiplexer = get_mocked_multiplexer(answer).await;
+                let response = multiplexer.send_message(query);
+                let response = tokio::select! {
+                    _ = multiplexer.next() => {
+                        // polling multiplexer to make it run
+                        panic!("should never end")
+                    },
+                    r = response.try_collect::<Vec<_>>() => r.unwrap(),
+                };
+                assert_eq!(response.len(), 1);
+                assert_eq!(response[0].answers.len(), axfr_response().len());
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_multiplexer_axfr_multi() {
-        subscribe();
-        let (query, answer) = axfr_query_answer_multi();
-        let mut multiplexer = get_mocked_multiplexer(answer).await;
-        let response = multiplexer.send_message(query);
-        let response = tokio::select! {
-            _ = multiplexer.next() => {
-                // polling multiplexer to make it run
-                panic!("should never end")
-            },
-            r = response.try_collect::<Vec<_>>() => r.unwrap(),
-        };
-        assert_eq!(response.len(), 2);
-        assert_eq!(
-            response.iter().map(|m| m.answers.len()).sum::<usize>(),
-            axfr_response().len()
-        );
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                let (query, answer) = axfr_query_answer_multi();
+                let mut multiplexer = get_mocked_multiplexer(answer).await;
+                let response = multiplexer.send_message(query);
+                let response = tokio::select! {
+                    _ = multiplexer.next() => {
+                        // polling multiplexer to make it run
+                        panic!("should never end")
+                    },
+                    r = response.try_collect::<Vec<_>>() => r.unwrap(),
+                };
+                assert_eq!(response.len(), 2);
+                assert_eq!(
+                    response.iter().map(|m| m.answers.len()).sum::<usize>(),
+                    axfr_response().len()
+                );
+            })
+            .await
     }
 }

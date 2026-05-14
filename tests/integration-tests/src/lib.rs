@@ -16,7 +16,7 @@ use std::{
 
 use futures::{
     Future, FutureExt,
-    future::{self, BoxFuture},
+    future::{self, LocalBoxFuture},
     stream::{Stream, StreamExt},
 };
 #[cfg(feature = "__dnssec")]
@@ -61,7 +61,7 @@ impl TestClientStream {
     pub fn new(
         catalog: Arc<Mutex<Catalog>>,
     ) -> (
-        BoxFuture<'static, Result<Self, NetError>>,
+        LocalBoxFuture<'static, Result<Self, NetError>>,
         BufDnsStreamHandle,
     ) {
         let (message_sender, outbound_messages) = BufDnsStreamHandle::new(([0, 0, 0, 0], 0).into());
@@ -110,7 +110,7 @@ impl TestResponseHandler {
     }
 }
 
-#[async_trait::async_trait]
+#[async_trait::async_trait(?Send)]
 impl ResponseHandler for TestResponseHandler {
     async fn send_response<'a>(
         &mut self,
@@ -192,7 +192,7 @@ pub struct NeverReturnsClientStream {
 #[allow(dead_code)]
 impl NeverReturnsClientStream {
     pub fn new() -> (
-        BoxFuture<'static, Result<Self, NetError>>,
+        LocalBoxFuture<'static, Result<Self, NetError>>,
         BufDnsStreamHandle,
     ) {
         let (message_sender, outbound_messages) = BufDnsStreamHandle::new(([0, 0, 0, 0], 0).into());
@@ -273,7 +273,7 @@ where
     let stream = UdpClientStream::builder(local_addr, TokioRuntimeProvider::new()).build();
     let (client, bg) = Client::from_sender(stream);
     let client = DnssecClient::from_client(client, Arc::new(trust_anchor));
-    tokio::spawn(bg);
+    tokio::task::spawn_local(bg);
 
     (client, server)
 }

@@ -31,210 +31,235 @@ use hickory_server::{
 use test_support::subscribe;
 
 /// Based on RFC 4035 section B.2.
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn name_error() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let (key, public_key) = generate_key();
-    let catalog = example_zone_catalog(key);
-    let (mut client, _honest_server) = setup_dnssec_client_server(catalog, &public_key).await;
+            let (key, public_key) = generate_key();
+            let catalog = example_zone_catalog(key);
+            let (mut client, _honest_server) =
+                setup_dnssec_client_server(catalog, &public_key).await;
 
-    let query_name = Name::parse("ml.example.", None).unwrap();
-    let query_type = RecordType::A;
-    let response = client
-        .query(query_name.clone(), DNSClass::IN, query_type)
+            let query_name = Name::parse("ml.example.", None).unwrap();
+            let query_type = RecordType::A;
+            let response = client
+                .query(query_name.clone(), DNSClass::IN, query_type)
+                .await
+                .unwrap();
+            print_response(&response);
+            assert_eq!(response.metadata.response_code, ResponseCode::NXDomain);
+
+            let nsec_count = response
+                .all_sections()
+                .filter(|record| record.record_type() == RecordType::NSEC)
+                .count();
+            assert_eq!(nsec_count, 2);
+
+            let dnskey_response = fetch_dnskey(&mut client).await;
+
+            // Proves name does not exist.
+            test_exclude_nsec(
+                &query_name,
+                query_type,
+                &response,
+                &dnskey_response,
+                Name::parse("b.example.", None).unwrap(),
+            )
+            .await;
+
+            // Proves covering wildcard name does not exist.
+            test_exclude_nsec(
+                &query_name,
+                query_type,
+                &response,
+                &dnskey_response,
+                Name::parse("example.", None).unwrap(),
+            )
+            .await;
+        })
         .await
-        .unwrap();
-    print_response(&response);
-    assert_eq!(response.metadata.response_code, ResponseCode::NXDomain);
-
-    let nsec_count = response
-        .all_sections()
-        .filter(|record| record.record_type() == RecordType::NSEC)
-        .count();
-    assert_eq!(nsec_count, 2);
-
-    let dnskey_response = fetch_dnskey(&mut client).await;
-
-    // Proves name does not exist.
-    test_exclude_nsec(
-        &query_name,
-        query_type,
-        &response,
-        &dnskey_response,
-        Name::parse("b.example.", None).unwrap(),
-    )
-    .await;
-
-    // Proves covering wildcard name does not exist.
-    test_exclude_nsec(
-        &query_name,
-        query_type,
-        &response,
-        &dnskey_response,
-        Name::parse("example.", None).unwrap(),
-    )
-    .await;
 }
 
 /// Based on RFC 4035 section B.3.
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn no_data_error() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let (key, public_key) = generate_key();
-    let catalog = example_zone_catalog(key);
-    let (mut client, _honest_server) = setup_dnssec_client_server(catalog, &public_key).await;
+            let (key, public_key) = generate_key();
+            let catalog = example_zone_catalog(key);
+            let (mut client, _honest_server) =
+                setup_dnssec_client_server(catalog, &public_key).await;
 
-    let query_name = Name::parse("ns1.example.", None).unwrap();
-    let query_type = RecordType::MX;
-    let response = client
-        .query(query_name.clone(), DNSClass::IN, query_type)
+            let query_name = Name::parse("ns1.example.", None).unwrap();
+            let query_type = RecordType::MX;
+            let response = client
+                .query(query_name.clone(), DNSClass::IN, query_type)
+                .await
+                .unwrap();
+            print_response(&response);
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+
+            let nsec_count = response
+                .all_sections()
+                .filter(|record| record.record_type() == RecordType::NSEC)
+                .count();
+            assert_eq!(nsec_count, 1);
+
+            let dnskey_response = fetch_dnskey(&mut client).await;
+
+            // Proves the requested RR type does not exist.
+            test_exclude_nsec(
+                &query_name,
+                query_type,
+                &response,
+                &dnskey_response,
+                Name::parse("ns1.example.", None).unwrap(),
+            )
+            .await;
+        })
         .await
-        .unwrap();
-    print_response(&response);
-    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
-
-    let nsec_count = response
-        .all_sections()
-        .filter(|record| record.record_type() == RecordType::NSEC)
-        .count();
-    assert_eq!(nsec_count, 1);
-
-    let dnskey_response = fetch_dnskey(&mut client).await;
-
-    // Proves the requested RR type does not exist.
-    test_exclude_nsec(
-        &query_name,
-        query_type,
-        &response,
-        &dnskey_response,
-        Name::parse("ns1.example.", None).unwrap(),
-    )
-    .await;
 }
 
 /// Based on RFC 4035 section B.6.
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn wildcard_expansion() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let (key, public_key) = generate_key();
-    let catalog = example_zone_catalog(key);
-    let (mut client, _honest_server) = setup_dnssec_client_server(catalog, &public_key).await;
+            let (key, public_key) = generate_key();
+            let catalog = example_zone_catalog(key);
+            let (mut client, _honest_server) =
+                setup_dnssec_client_server(catalog, &public_key).await;
 
-    let query_name = Name::parse("a.z.w.example.", None).unwrap();
-    let query_type = RecordType::MX;
-    let response = client
-        .query(query_name.clone(), DNSClass::IN, query_type)
+            let query_name = Name::parse("a.z.w.example.", None).unwrap();
+            let query_type = RecordType::MX;
+            let response = client
+                .query(query_name.clone(), DNSClass::IN, query_type)
+                .await
+                .unwrap();
+            print_response(&response);
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+
+            let nsec_count = response
+                .authorities
+                .iter()
+                .filter(|record| record.record_type() == RecordType::NSEC)
+                .count();
+            assert_eq!(nsec_count, 1);
+
+            let dnskey_response = fetch_dnskey(&mut client).await;
+
+            // Proves that no closer match exists.
+            test_exclude_nsec(
+                &query_name,
+                query_type,
+                &response,
+                &dnskey_response,
+                Name::parse("x.y.w.example.", None).unwrap(),
+            )
+            .await;
+        })
         .await
-        .unwrap();
-    print_response(&response);
-    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
-
-    let nsec_count = response
-        .authorities
-        .iter()
-        .filter(|record| record.record_type() == RecordType::NSEC)
-        .count();
-    assert_eq!(nsec_count, 1);
-
-    let dnskey_response = fetch_dnskey(&mut client).await;
-
-    // Proves that no closer match exists.
-    test_exclude_nsec(
-        &query_name,
-        query_type,
-        &response,
-        &dnskey_response,
-        Name::parse("x.y.w.example.", None).unwrap(),
-    )
-    .await;
 }
 
 /// Based on RFC 4035 section B.7.
 #[ignore = "Authoritative response uses wrong response code"]
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn wildcard_no_data_error() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let (key, public_key) = generate_key();
-    let catalog = example_zone_catalog(key);
-    let (mut client, _honest_server) = setup_dnssec_client_server(catalog, &public_key).await;
+            let (key, public_key) = generate_key();
+            let catalog = example_zone_catalog(key);
+            let (mut client, _honest_server) =
+                setup_dnssec_client_server(catalog, &public_key).await;
 
-    let query_name = Name::parse("a.z.w.example.", None).unwrap();
-    let query_type = RecordType::AAAA;
-    let response = client
-        .query(query_name.clone(), DNSClass::IN, query_type)
+            let query_name = Name::parse("a.z.w.example.", None).unwrap();
+            let query_type = RecordType::AAAA;
+            let response = client
+                .query(query_name.clone(), DNSClass::IN, query_type)
+                .await
+                .unwrap();
+            print_response(&response);
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+
+            let nsec_count = response
+                .all_sections()
+                .filter(|record| record.record_type() == RecordType::NSEC)
+                .count();
+            assert_eq!(nsec_count, 2);
+
+            let dnskey_response = fetch_dnskey(&mut client).await;
+
+            // Proves that the matching wildcard name does not have the requested RR type.
+            test_exclude_nsec(
+                &query_name,
+                query_type,
+                &response,
+                &dnskey_response,
+                Name::parse("x.y.w.example.", None).unwrap(),
+            )
+            .await;
+
+            // Proves that no closer match exists.
+            test_exclude_nsec(
+                &query_name,
+                query_type,
+                &response,
+                &dnskey_response,
+                Name::parse("*.w.example.", None).unwrap(),
+            )
+            .await;
+        })
         .await
-        .unwrap();
-    print_response(&response);
-    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
-
-    let nsec_count = response
-        .all_sections()
-        .filter(|record| record.record_type() == RecordType::NSEC)
-        .count();
-    assert_eq!(nsec_count, 2);
-
-    let dnskey_response = fetch_dnskey(&mut client).await;
-
-    // Proves that the matching wildcard name does not have the requested RR type.
-    test_exclude_nsec(
-        &query_name,
-        query_type,
-        &response,
-        &dnskey_response,
-        Name::parse("x.y.w.example.", None).unwrap(),
-    )
-    .await;
-
-    // Proves that no closer match exists.
-    test_exclude_nsec(
-        &query_name,
-        query_type,
-        &response,
-        &dnskey_response,
-        Name::parse("*.w.example.", None).unwrap(),
-    )
-    .await;
 }
 
 /// Based on RFC 4035 section B.8.
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn ds_child_zone_no_data_error() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let (key, public_key) = generate_key();
-    let catalog = example_zone_catalog(key);
-    let (mut client, _honest_server) = setup_dnssec_client_server(catalog, &public_key).await;
+            let (key, public_key) = generate_key();
+            let catalog = example_zone_catalog(key);
+            let (mut client, _honest_server) =
+                setup_dnssec_client_server(catalog, &public_key).await;
 
-    let query_name = Name::parse("example.", None).unwrap();
-    let query_type = RecordType::DS;
-    let response = client
-        .query(query_name.clone(), DNSClass::IN, query_type)
+            let query_name = Name::parse("example.", None).unwrap();
+            let query_type = RecordType::DS;
+            let response = client
+                .query(query_name.clone(), DNSClass::IN, query_type)
+                .await
+                .unwrap();
+            print_response(&response);
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+
+            let nsec_count = response
+                .all_sections()
+                .filter(|record| record.record_type() == RecordType::NSEC)
+                .count();
+            assert_eq!(nsec_count, 1);
+
+            let dnskey_response = fetch_dnskey(&mut client).await;
+
+            // Proves the requested RR type does not exist.
+            test_exclude_nsec(
+                &query_name,
+                query_type,
+                &response,
+                &dnskey_response,
+                Name::parse("example.", None).unwrap(),
+            )
+            .await;
+        })
         .await
-        .unwrap();
-    print_response(&response);
-    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
-
-    let nsec_count = response
-        .all_sections()
-        .filter(|record| record.record_type() == RecordType::NSEC)
-        .count();
-    assert_eq!(nsec_count, 1);
-
-    let dnskey_response = fetch_dnskey(&mut client).await;
-
-    // Proves the requested RR type does not exist.
-    test_exclude_nsec(
-        &query_name,
-        query_type,
-        &response,
-        &dnskey_response,
-        Name::parse("example.", None).unwrap(),
-    )
-    .await;
 }
 
 /// Modifies a response to remove a specific NSEC record, and confirms that the validating client

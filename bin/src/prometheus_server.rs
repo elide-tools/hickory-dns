@@ -46,7 +46,7 @@ impl PrometheusServer {
         let cancellation_token = CancellationToken::new();
         let token_clone = cancellation_token.clone();
         let shutdown = GracefulShutdown::new();
-        let join_handle = tokio::spawn(async move {
+        let join_handle = tokio::task::spawn_local(async move {
             let builder = Builder::new(TokioExecutor::new());
             loop {
                 let stream = select! {
@@ -72,7 +72,7 @@ impl PrometheusServer {
                 );
                 let conn = builder.serve_connection_with_upgrades(io, svc);
                 let conn = shutdown.watch(conn.into_owned());
-                tokio::spawn(async move {
+                tokio::task::spawn_local(async move {
                     if let Err(error) = conn.await {
                         debug!(%error, "connection error");
                     }

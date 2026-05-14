@@ -9,7 +9,7 @@
 
 use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 
-use futures_util::future::BoxFuture;
+use futures_util::future::LocalBoxFuture;
 #[cfg(not(feature = "rustls-platform-verifier"))]
 use rustls::RootCertStore;
 use rustls::{
@@ -98,7 +98,7 @@ pub fn tls_client_connect<P: RuntimeProvider>(
     client_config: Arc<ClientConfig>,
     provider: P,
 ) -> (
-    BoxFuture<'static, Result<TlsClientStream<P::Tcp>, NetError>>,
+    LocalBoxFuture<'static, Result<TlsClientStream<P::Tcp>, NetError>>,
     BufDnsStreamHandle,
 ) {
     tls_client_connect_with_bind_addr(name_server, None, server_name, client_config, provider)
@@ -119,7 +119,7 @@ pub fn tls_client_connect_with_bind_addr<P: RuntimeProvider>(
     client_config: Arc<ClientConfig>,
     provider: P,
 ) -> (
-    BoxFuture<'static, Result<TlsClientStream<P::Tcp>, NetError>>,
+    LocalBoxFuture<'static, Result<TlsClientStream<P::Tcp>, NetError>>,
     BufDnsStreamHandle,
 ) {
     let (message_sender, outbound_messages) = BufDnsStreamHandle::new(name_server);
@@ -157,7 +157,7 @@ fn tls_client_connect_with_future<S: DnsTcpStream>(
     server_name: ServerName<'static>,
     client_config: Arc<ClientConfig>,
 ) -> (
-    impl Future<Output = Result<TlsClientStream<S>, NetError>> + Send + 'static,
+    impl Future<Output = Result<TlsClientStream<S>, NetError>> + 'static,
     BufDnsStreamHandle,
 ) {
     let (message_sender, outbound_messages) = BufDnsStreamHandle::new(socket_addr);

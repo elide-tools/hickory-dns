@@ -73,16 +73,18 @@ fn run() -> Result<(), String> {
 
     info!("Hickory DNS {} starting...", env!("CARGO_PKG_VERSION"));
 
-    let mut runtime = runtime::Builder::new_multi_thread();
-    runtime.enable_all().thread_name("hickory-server-runtime");
-    if let Some(workers) = args.workers {
-        runtime.worker_threads(workers);
-    }
-    let runtime = runtime
+    // The compio fork removes `Send`/`Sync` bounds throughout, so the
+    // server runs on a current-thread runtime inside a LocalSet (`args.workers`
+    // is therefore unused).
+    let _ = args.workers;
+    let runtime = runtime::Builder::new_current_thread()
+        .enable_all()
+        .thread_name("hickory-server-runtime")
         .build()
         .map_err(|err| format!("failed to initialize Tokio runtime: {err}"))?;
 
-    runtime.block_on(args.run())
+    let local = tokio::task::LocalSet::new();
+    runtime.block_on(local.run_until(args.run()))
 }
 
 #[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]

@@ -21,518 +21,561 @@ use crate::{
     },
 };
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn recursor_connection_deduplication() -> Result<(), NetError> {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let query_name = Name::from_ascii("host.hickory-dns.testing.")?;
-    let dup_query_name = Name::from_ascii("host.hickory-dns-dup.testing.")?;
-    let (provider, options) = test_fixture()?;
-    let recursor = Recursor::with_options(&[ROOT_IP], options, provider.clone())?;
+            let query_name = Name::from_ascii("host.hickory-dns.testing.")?;
+            let dup_query_name = Name::from_ascii("host.hickory-dns-dup.testing.")?;
+            let (provider, options) = test_fixture()?;
+            let recursor = Recursor::with_options(&[ROOT_IP], options, provider.clone())?;
 
-    // This test is inspecting the number of new TCP connection calls for each nameserver.
-    // If deduplication is working correctly, there should be one for each after the
-    // first query (because the handler returns truncated messages), and there should
-    // still be one for each after the second query, particularly to the leaf IP which
-    // is used in two separate zones.
-    for query in [query_name, dup_query_name] {
-        let response = recursor
-            .resolve(Query::new(query, RecordType::A), Instant::now(), false)
-            .await?;
+            // This test is inspecting the number of new TCP connection calls for each nameserver.
+            // If deduplication is working correctly, there should be one for each after the
+            // first query (because the handler returns truncated messages), and there should
+            // still be one for each after the second query, particularly to the leaf IP which
+            // is used in two separate zones.
+            for query in [query_name, dup_query_name] {
+                let response = recursor
+                    .resolve(Query::new(query, RecordType::A), Instant::now(), false)
+                    .await?;
 
-        assert_eq!(response.response_code, ResponseCode::NoError);
+                assert_eq!(response.response_code, ResponseCode::NoError);
 
-        assert_eq!(
-            provider.count_new_connection_calls(ROOT_IP, Protocol::Tcp),
-            1
-        );
-        assert_eq!(
-            provider.count_new_connection_calls(TLD_IP, Protocol::Tcp),
-            1
-        );
-        assert_eq!(
-            provider.count_new_connection_calls(LEAF_IP, Protocol::Tcp),
-            1
-        );
-    }
+                assert_eq!(
+                    provider.count_new_connection_calls(ROOT_IP, Protocol::Tcp),
+                    1
+                );
+                assert_eq!(
+                    provider.count_new_connection_calls(TLD_IP, Protocol::Tcp),
+                    1
+                );
+                assert_eq!(
+                    provider.count_new_connection_calls(LEAF_IP, Protocol::Tcp),
+                    1
+                );
+            }
 
-    Ok(())
+            Ok(())
+        })
+        .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn recursor_connection_deduplication_non_cached() -> Result<(), NetError> {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let query_name = Name::from_ascii("host.hickory-dns.testing.")?;
-    let dup_query_name = Name::from_ascii("host.hickory-dns-dup.testing.")?;
-    let (provider, options) = test_fixture()?;
-    let recursor = Recursor::with_options(
-        &[ROOT_IP],
-        RecursorOptions {
-            ns_cache_size: 1,
-            ..options
-        },
-        provider.clone(),
-    )?;
+            let query_name = Name::from_ascii("host.hickory-dns.testing.")?;
+            let dup_query_name = Name::from_ascii("host.hickory-dns-dup.testing.")?;
+            let (provider, options) = test_fixture()?;
+            let recursor = Recursor::with_options(
+                &[ROOT_IP],
+                RecursorOptions {
+                    ns_cache_size: 1,
+                    ..options
+                },
+                provider.clone(),
+            )?;
 
-    let response = recursor
-        .resolve(Query::new(query_name, RecordType::A), Instant::now(), false)
-        .await?;
+            let response = recursor
+                .resolve(Query::new(query_name, RecordType::A), Instant::now(), false)
+                .await?;
 
-    assert_eq!(response.response_code, ResponseCode::NoError);
-    assert_eq!(
-        provider.count_new_connection_calls(ROOT_IP, Protocol::Tcp),
-        1
-    );
-    assert_eq!(
-        provider.count_new_connection_calls(TLD_IP, Protocol::Tcp),
-        1
-    );
-    assert_eq!(
-        provider.count_new_connection_calls(LEAF_IP, Protocol::Tcp),
-        1
-    );
+            assert_eq!(response.response_code, ResponseCode::NoError);
+            assert_eq!(
+                provider.count_new_connection_calls(ROOT_IP, Protocol::Tcp),
+                1
+            );
+            assert_eq!(
+                provider.count_new_connection_calls(TLD_IP, Protocol::Tcp),
+                1
+            );
+            assert_eq!(
+                provider.count_new_connection_calls(LEAF_IP, Protocol::Tcp),
+                1
+            );
 
-    // With the ns_cache_size set to 1, we should see new connections for the TLD
-    // and leaf queries because the NameServer objects have dropped out of the
-    // connection cache.
-    let response = recursor
-        .resolve(
-            Query::new(dup_query_name, RecordType::A),
-            Instant::now(),
-            false,
-        )
+            // With the ns_cache_size set to 1, we should see new connections for the TLD
+            // and leaf queries because the NameServer objects have dropped out of the
+            // connection cache.
+            let response = recursor
+                .resolve(
+                    Query::new(dup_query_name, RecordType::A),
+                    Instant::now(),
+                    false,
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(response.response_code, ResponseCode::NoError);
+            // Roots aren't subject to cache expiration
+            assert_eq!(
+                provider.count_new_connection_calls(ROOT_IP, Protocol::Tcp),
+                1
+            );
+            assert_eq!(
+                provider.count_new_connection_calls(TLD_IP, Protocol::Tcp),
+                2
+            );
+            assert_eq!(
+                provider.count_new_connection_calls(LEAF_IP, Protocol::Tcp),
+                2
+            );
+
+            Ok(())
+        })
         .await
-        .unwrap();
-
-    assert_eq!(response.response_code, ResponseCode::NoError);
-    // Roots aren't subject to cache expiration
-    assert_eq!(
-        provider.count_new_connection_calls(ROOT_IP, Protocol::Tcp),
-        1
-    );
-    assert_eq!(
-        provider.count_new_connection_calls(TLD_IP, Protocol::Tcp),
-        2
-    );
-    assert_eq!(
-        provider.count_new_connection_calls(LEAF_IP, Protocol::Tcp),
-        2
-    );
-
-    Ok(())
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn name_server_cache_ttl() -> Result<(), NetError> {
-    let query_1_name = Name::from_ascii("host.hickory-dns.testing.")?;
-    let query_2_name = Name::from_ascii("host2.hickory-dns.testing.")?;
-
-    let target_1_ip_1 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1));
-    let target_1_ip_2 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2));
-    let target_2_ip_1 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1));
-    let target_2_ip_2 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2));
-
-    let zone_ttl = 60;
-    let recursor = ns_cache_test_fixture(zone_ttl, zone_ttl, TtlConfig::default(), false)?;
-
-    let response = ttl_lookup(&recursor, &query_1_name).await?;
-    assert!(validate_response(response, &query_1_name, target_1_ip_1));
-
-    let response = ttl_lookup(&recursor, &query_2_name).await?;
-    assert!(validate_response(response, &query_2_name, target_2_ip_1));
-
-    // Query the names again after pausing for 2 * the zone ttl, which should
-    // force the recursor to discard the cached zone and query again.  The TLD
-    // server will return a different nameserver on the second query which will
-    // in turn provide different answers to the A queries.
-    let _ = TokioTime::advance(Duration::from_secs((zone_ttl * 2) as u64)).await;
-
-    let response = ttl_lookup(&recursor, &query_1_name).await?;
-    assert!(validate_response(response, &query_1_name, target_1_ip_2));
-
-    let response = ttl_lookup(&recursor, &query_2_name).await?;
-    assert!(validate_response(response, &query_2_name, target_2_ip_2));
-
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-async fn name_server_cache_ttl_clamp_min() -> Result<(), NetError> {
-    let query_1_name = Name::from_ascii("host.hickory-dns.testing.")?;
-    let query_2_name = Name::from_ascii("host2.hickory-dns.testing.")?;
-
-    let target_1_ip_1 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1));
-    let target_1_ip_2 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2));
-    let target_2_ip_1 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1));
-    let target_2_ip_2 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2));
-
-    let zone_ttl = 60;
-    let recursor_min_ttl: u32 = 240;
-    let recursor_max_ttl = 86400;
-
-    assert!(zone_ttl * 2 < recursor_min_ttl); // test pre-requisite
-    let opts = ResolverOpts {
-        positive_min_ttl: Some(Duration::from_secs(recursor_min_ttl as u64)),
-        positive_max_ttl: Some(Duration::from_secs(recursor_max_ttl)),
-        ..ResolverOpts::default()
-    };
-
-    let recursor = ns_cache_test_fixture(zone_ttl, zone_ttl, TtlConfig::from_opts(&opts), false)?;
-
-    let response = ttl_lookup(&recursor, &query_1_name).await?;
-    assert!(validate_response(response, &query_1_name, target_1_ip_1));
-
-    let response = ttl_lookup(&recursor, &query_2_name).await?;
-    assert!(validate_response(response, &query_2_name, target_2_ip_1));
-
-    // Wait for longer than the zone ttl, but less than the recursor_min_ttl to make sure
-    // the cache was clamped.  The A queries should return the same results as above.
-    let _ = TokioTime::advance(Duration::from_secs(u64::from(zone_ttl * 2))).await;
-
-    let response = ttl_lookup(&recursor, &query_1_name).await?;
-    assert!(validate_response(response, &query_1_name, target_1_ip_1));
-
-    let response = ttl_lookup(&recursor, &query_2_name).await?;
-    assert!(validate_response(response, &query_2_name, target_2_ip_1));
-
-    // Wait for recursor_min_ttl seconds, which should cause the NS cache to expire.
-    let _ = TokioTime::advance(Duration::from_secs(recursor_min_ttl as u64)).await;
-
-    let response = ttl_lookup(&recursor, &query_1_name).await?;
-    assert!(validate_response(response, &query_1_name, target_1_ip_2));
-
-    let response = ttl_lookup(&recursor, &query_2_name).await?;
-    assert!(validate_response(response, &query_2_name, target_2_ip_2));
-
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-async fn name_server_cache_ttl_clamp_max() -> Result<(), NetError> {
-    let query_1_name = Name::from_ascii("host.hickory-dns.testing.")?;
-    let query_2_name = Name::from_ascii("host2.hickory-dns.testing.")?;
-
-    let target_1_ip_1 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1));
-    let target_1_ip_2 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2));
-    let target_2_ip_1 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1));
-    let target_2_ip_2 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2));
-
-    let zone_ttl: u32 = 3600;
-    let recursor_min_ttl = 1;
-    let recursor_max_ttl = 60;
-
-    assert!(zone_ttl > recursor_max_ttl * 2); // test pre-requisite
-
-    let opts = ResolverOpts {
-        positive_min_ttl: Some(Duration::from_secs(recursor_min_ttl)),
-        positive_max_ttl: Some(Duration::from_secs(recursor_max_ttl as u64)),
-        ..ResolverOpts::default()
-    };
-
-    let recursor = ns_cache_test_fixture(zone_ttl, zone_ttl, TtlConfig::from_opts(&opts), false)?;
-
-    let response = ttl_lookup(&recursor, &query_1_name).await?;
-    assert!(validate_response(response, &query_1_name, target_1_ip_1));
-
-    let response = ttl_lookup(&recursor, &query_2_name).await?;
-    assert!(validate_response(response, &query_2_name, target_2_ip_1));
-
-    // Wait for longer than the recursor_max_ttl, but less than the zone ttl to make
-    // sure the max clamp is respected.
-    let _ = TokioTime::advance(Duration::from_secs(u64::from(recursor_max_ttl * 2))).await;
-
-    let response = ttl_lookup(&recursor, &query_1_name).await?;
-    assert!(validate_response(response, &query_1_name, target_1_ip_2));
-
-    let response = ttl_lookup(&recursor, &query_2_name).await?;
-    assert!(validate_response(response, &query_2_name, target_2_ip_2));
-
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-async fn name_server_cache_ttl_glue() -> Result<(), NetError> {
-    let query_1_name = Name::from_ascii("host.hickory-dns.testing.")?;
-    let query_2_name = Name::from_ascii("host2.hickory-dns.testing.")?;
-
-    let target_1_ip_1 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1));
-    let target_1_ip_2 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2));
-    let target_2_ip_1 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1));
-    let target_2_ip_2 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2));
-
-    let zone_ttl = 60;
-    let ns_ttl = 15;
-
-    assert!(zone_ttl > ns_ttl * 2); // test pre-requisite
-    let recursor = ns_cache_test_fixture(zone_ttl, ns_ttl, TtlConfig::default(), false)?;
-
-    let response = ttl_lookup(&recursor, &query_1_name).await?;
-    assert!(validate_response(response, &query_1_name, target_1_ip_1));
-
-    let response = ttl_lookup(&recursor, &query_2_name).await?;
-    assert!(validate_response(response, &query_2_name, target_2_ip_1));
-
-    // Query the names again after pausing for 2 * the NS record (zone) ttl.
-    // The cache lifetime is derived from the NS record TTL, not the glue
-    // record TTL, so we must wait past zone_ttl for the entry to expire and
-    // force the recursor to re-query the TLD server.  The TLD server will
-    // return a different nameserver on the second query which will in turn
-    // provide different answers to the A queries.
-    let _ = TokioTime::advance(Duration::from_secs((zone_ttl * 2) as u64)).await;
-
-    let response = ttl_lookup(&recursor, &query_1_name).await?;
-    assert!(validate_response(response, &query_1_name, target_1_ip_2));
-
-    let response = ttl_lookup(&recursor, &query_2_name).await?;
-    assert!(validate_response(response, &query_2_name, target_2_ip_2));
-
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-async fn name_server_cache_ttl_glue_off_domain() -> Result<(), NetError> {
-    let query_1_name = Name::from_ascii("host.hickory-dns.testing.")?;
-    let query_2_name = Name::from_ascii("host2.hickory-dns.testing.")?;
-
-    let target_1_ip_1 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1));
-    let target_1_ip_2 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2));
-    let target_2_ip_1 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1));
-    let target_2_ip_2 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2));
-
-    let zone_ttl = 60;
-    let ns_ttl = 15;
-
-    assert!(zone_ttl > ns_ttl * 2); // test pre-requisite
-    // Use ns.otherdomain.testing. as the authoritative name server for this test.
-    let recursor = ns_cache_test_fixture(zone_ttl, ns_ttl, TtlConfig::default(), true)?;
-
-    let response = ttl_lookup(&recursor, &query_1_name).await?;
-    assert!(validate_response(response, &query_1_name, target_1_ip_1));
-
-    let response = ttl_lookup(&recursor, &query_2_name).await?;
-    assert!(validate_response(response, &query_2_name, target_2_ip_1));
-
-    // Query the names again after pausing for 2 * the ns record ttl, which should
-    // force the recursor to discard the cached zone and query again.  The TLD
-    // server will return a different nameserver on the second query which will
-    // in turn provide different answers to the A queries.
-    let _ = TokioTime::advance(Duration::from_secs((ns_ttl * 2) as u64)).await;
-
-    let response = ttl_lookup(&recursor, &query_1_name).await?;
-    assert!(validate_response(response, &query_1_name, target_1_ip_2));
-
-    let response = ttl_lookup(&recursor, &query_2_name).await?;
-    assert!(validate_response(response, &query_2_name, target_2_ip_2));
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn ns_pool_zone_name_test() -> Result<(), NetError> {
-    subscribe();
-
-    let query_name = Name::from_ascii("host.hickory-dns.testing.")?;
-    let nx_query_name = Name::from_ascii("invalid.hickory-dns.testing.")?;
-    let delegated_query_name = Name::from_ascii("host.delegated.hickory-dns.testing.")?;
-    let ent_query_name = Name::from_ascii("ent.hickory-dns.testing.")?;
-    let ent_delegated_query_name = Name::from_ascii("host.delegated.ent.hickory-dns.testing.")?;
-
-    let tld_zone = Name::from_ascii("testing.")?;
-    let tld_ns = Name::from_ascii("testing.testing.")?;
-    let leaf_zone = Name::from_ascii("hickory-dns.testing.")?;
-    let leaf_ns = Name::from_ascii("ns.hickory-dns.testing.")?;
-    let delegated_leaf_zone = Name::from_ascii("delegated.hickory-dns.testing.")?;
-    let delegated_leaf_ns = Name::from_ascii("ns.delegated.hickory-dns.testing.")?;
-    let ent_delegated_leaf_zone = Name::from_ascii("delegated.ent.hickory-dns.testing.")?;
-    let ent_delegated_leaf_ns = Name::from_ascii("ns.delegated.ent.hickory-dns.testing.")?;
-
-    let responses = vec![
-        MockRecord::ns(ROOT_IP, &tld_zone, &tld_ns),
-        MockRecord::a(ROOT_IP, &tld_ns, TLD_IP)
-            .with_query_name(&tld_zone)
-            .with_query_type(RecordType::NS)
-            .with_section(MockResponseSection::Additional),
-        MockRecord::ns(TLD_IP, &leaf_zone, &leaf_ns),
-        MockRecord::a(TLD_IP, &leaf_ns, LEAF_IP)
-            .with_query_name(&leaf_zone)
-            .with_query_type(RecordType::NS)
-            .with_section(MockResponseSection::Additional),
-        MockRecord::ns(LEAF_IP, &delegated_leaf_zone, &delegated_leaf_ns),
-        MockRecord::a(LEAF_IP, &delegated_leaf_ns, DELEGATED_LEAF_IP)
-            .with_query_name(&delegated_leaf_zone)
-            .with_query_type(RecordType::NS)
-            .with_section(MockResponseSection::Additional),
-        MockRecord::ns(LEAF_IP, &ent_delegated_leaf_zone, &ent_delegated_leaf_ns),
-        MockRecord::a(LEAF_IP, &ent_delegated_leaf_ns, ENT_DELEGATED_LEAF_IP)
-            .with_query_name(&ent_delegated_leaf_zone)
-            .with_query_type(RecordType::NS)
-            .with_section(MockResponseSection::Additional),
-        MockRecord::a(LEAF_IP, &query_name, LEAF_IP),
-        MockRecord::a(LEAF_IP, &ent_query_name, LEAF_IP),
-        MockRecord::a(DELEGATED_LEAF_IP, &delegated_query_name, DELEGATED_LEAF_IP),
-        MockRecord::a(
-            ENT_DELEGATED_LEAF_IP,
-            &ent_delegated_query_name,
-            ENT_DELEGATED_LEAF_IP,
-        ),
-    ];
-
-    let recursor_no_cache = Recursor::with_options(
-        &[ROOT_IP],
-        RecursorOptions {
-            deny_server: Vec::new(),
-            ns_cache_size: 1,
-            ..RecursorOptions::default()
-        },
-        MockProvider::new(MockNetworkHandler::new(responses.clone())),
-    )?;
-
-    let recursor_cache = Recursor::with_options(
-        &[ROOT_IP],
-        RecursorOptions {
-            deny_server: Vec::new(),
-            ns_cache_size: 1024,
-            ..RecursorOptions::default()
-        },
-        MockProvider::new(MockNetworkHandler::new(responses.clone())),
-    )?;
-
-    for recursor in [recursor_no_cache, recursor_cache] {
-        assert_eq!(
-            get_zone_name(&recursor, &query_name).await?,
-            Some(leaf_zone.clone())
-        );
-        assert_eq!(
-            get_zone_name(&recursor, &leaf_zone).await?,
-            Some(leaf_zone.clone())
-        );
-        assert_eq!(
-            get_zone_name(&recursor, &nx_query_name).await?,
-            Some(leaf_zone.clone())
-        );
-        assert_eq!(
-            get_zone_name(&recursor, &delegated_query_name).await?,
-            Some(delegated_leaf_zone.clone())
-        );
-        assert_eq!(
-            get_zone_name(&recursor, &ent_query_name).await?,
-            Some(leaf_zone.clone())
-        );
-        assert_eq!(
-            get_zone_name(&recursor, &ent_delegated_query_name).await?,
-            Some(ent_delegated_leaf_zone.clone())
-        );
-
-        // Sanity check - IPs are correct
-        assert!(validate_response(
-            ttl_lookup(&recursor, &query_name).await?,
-            &query_name,
-            LEAF_IP
-        ));
-        assert!(validate_response(
-            ttl_lookup(&recursor, &delegated_query_name).await?,
-            &delegated_query_name,
-            DELEGATED_LEAF_IP
-        ));
-        assert!(validate_response(
-            ttl_lookup(&recursor, &ent_delegated_query_name).await?,
-            &ent_delegated_query_name,
-            ENT_DELEGATED_LEAF_IP
-        ));
-    }
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn not_fully_qualified_domain_name_in_query() -> Result<(), NetError> {
-    subscribe();
-
-    let j_root_servers_net_ip = IpAddr::from([192, 58, 128, 30]);
-    let recursor = Recursor::with_options(
-        &[j_root_servers_net_ip],
-        RecursorOptions::default(),
-        TokioRuntimeProvider::default(),
-    )?;
-
-    let name = Name::from_ascii("example.com")?;
-    assert!(!name.is_fqdn());
-    let query = Query::new(name, RecordType::A);
-    let res = recursor
-        .resolve(query, Instant::now(), false)
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            let query_1_name = Name::from_ascii("host.hickory-dns.testing.")?;
+            let query_2_name = Name::from_ascii("host2.hickory-dns.testing.")?;
+
+            let target_1_ip_1 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1));
+            let target_1_ip_2 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2));
+            let target_2_ip_1 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1));
+            let target_2_ip_2 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2));
+
+            let zone_ttl = 60;
+            let recursor = ns_cache_test_fixture(zone_ttl, zone_ttl, TtlConfig::default(), false)?;
+
+            let response = ttl_lookup(&recursor, &query_1_name).await?;
+            assert!(validate_response(response, &query_1_name, target_1_ip_1));
+
+            let response = ttl_lookup(&recursor, &query_2_name).await?;
+            assert!(validate_response(response, &query_2_name, target_2_ip_1));
+
+            // Query the names again after pausing for 2 * the zone ttl, which should
+            // force the recursor to discard the cached zone and query again.  The TLD
+            // server will return a different nameserver on the second query which will
+            // in turn provide different answers to the A queries.
+            let _ = TokioTime::advance(Duration::from_secs((zone_ttl * 2) as u64)).await;
+
+            let response = ttl_lookup(&recursor, &query_1_name).await?;
+            assert!(validate_response(response, &query_1_name, target_1_ip_2));
+
+            let response = ttl_lookup(&recursor, &query_2_name).await?;
+            assert!(validate_response(response, &query_2_name, target_2_ip_2));
+
+            Ok(())
+        })
         .await
-        .unwrap_err();
-    assert!(res.to_string().contains("fully qualified"));
-
-    Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn name_server_cache_ttl_clamp_min() -> Result<(), NetError> {
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            let query_1_name = Name::from_ascii("host.hickory-dns.testing.")?;
+            let query_2_name = Name::from_ascii("host2.hickory-dns.testing.")?;
+
+            let target_1_ip_1 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1));
+            let target_1_ip_2 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2));
+            let target_2_ip_1 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1));
+            let target_2_ip_2 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2));
+
+            let zone_ttl = 60;
+            let recursor_min_ttl: u32 = 240;
+            let recursor_max_ttl = 86400;
+
+            assert!(zone_ttl * 2 < recursor_min_ttl); // test pre-requisite
+            let opts = ResolverOpts {
+                positive_min_ttl: Some(Duration::from_secs(recursor_min_ttl as u64)),
+                positive_max_ttl: Some(Duration::from_secs(recursor_max_ttl)),
+                ..ResolverOpts::default()
+            };
+
+            let recursor =
+                ns_cache_test_fixture(zone_ttl, zone_ttl, TtlConfig::from_opts(&opts), false)?;
+
+            let response = ttl_lookup(&recursor, &query_1_name).await?;
+            assert!(validate_response(response, &query_1_name, target_1_ip_1));
+
+            let response = ttl_lookup(&recursor, &query_2_name).await?;
+            assert!(validate_response(response, &query_2_name, target_2_ip_1));
+
+            // Wait for longer than the zone ttl, but less than the recursor_min_ttl to make sure
+            // the cache was clamped.  The A queries should return the same results as above.
+            let _ = TokioTime::advance(Duration::from_secs(u64::from(zone_ttl * 2))).await;
+
+            let response = ttl_lookup(&recursor, &query_1_name).await?;
+            assert!(validate_response(response, &query_1_name, target_1_ip_1));
+
+            let response = ttl_lookup(&recursor, &query_2_name).await?;
+            assert!(validate_response(response, &query_2_name, target_2_ip_1));
+
+            // Wait for recursor_min_ttl seconds, which should cause the NS cache to expire.
+            let _ = TokioTime::advance(Duration::from_secs(recursor_min_ttl as u64)).await;
+
+            let response = ttl_lookup(&recursor, &query_1_name).await?;
+            assert!(validate_response(response, &query_1_name, target_1_ip_2));
+
+            let response = ttl_lookup(&recursor, &query_2_name).await?;
+            assert!(validate_response(response, &query_2_name, target_2_ip_2));
+
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn name_server_cache_ttl_clamp_max() -> Result<(), NetError> {
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            let query_1_name = Name::from_ascii("host.hickory-dns.testing.")?;
+            let query_2_name = Name::from_ascii("host2.hickory-dns.testing.")?;
+
+            let target_1_ip_1 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1));
+            let target_1_ip_2 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2));
+            let target_2_ip_1 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1));
+            let target_2_ip_2 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2));
+
+            let zone_ttl: u32 = 3600;
+            let recursor_min_ttl = 1;
+            let recursor_max_ttl = 60;
+
+            assert!(zone_ttl > recursor_max_ttl * 2); // test pre-requisite
+
+            let opts = ResolverOpts {
+                positive_min_ttl: Some(Duration::from_secs(recursor_min_ttl)),
+                positive_max_ttl: Some(Duration::from_secs(recursor_max_ttl as u64)),
+                ..ResolverOpts::default()
+            };
+
+            let recursor =
+                ns_cache_test_fixture(zone_ttl, zone_ttl, TtlConfig::from_opts(&opts), false)?;
+
+            let response = ttl_lookup(&recursor, &query_1_name).await?;
+            assert!(validate_response(response, &query_1_name, target_1_ip_1));
+
+            let response = ttl_lookup(&recursor, &query_2_name).await?;
+            assert!(validate_response(response, &query_2_name, target_2_ip_1));
+
+            // Wait for longer than the recursor_max_ttl, but less than the zone ttl to make
+            // sure the max clamp is respected.
+            let _ = TokioTime::advance(Duration::from_secs(u64::from(recursor_max_ttl * 2))).await;
+
+            let response = ttl_lookup(&recursor, &query_1_name).await?;
+            assert!(validate_response(response, &query_1_name, target_1_ip_2));
+
+            let response = ttl_lookup(&recursor, &query_2_name).await?;
+            assert!(validate_response(response, &query_2_name, target_2_ip_2));
+
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn name_server_cache_ttl_glue() -> Result<(), NetError> {
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            let query_1_name = Name::from_ascii("host.hickory-dns.testing.")?;
+            let query_2_name = Name::from_ascii("host2.hickory-dns.testing.")?;
+
+            let target_1_ip_1 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1));
+            let target_1_ip_2 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2));
+            let target_2_ip_1 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1));
+            let target_2_ip_2 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2));
+
+            let zone_ttl = 60;
+            let ns_ttl = 15;
+
+            assert!(zone_ttl > ns_ttl * 2); // test pre-requisite
+            let recursor = ns_cache_test_fixture(zone_ttl, ns_ttl, TtlConfig::default(), false)?;
+
+            let response = ttl_lookup(&recursor, &query_1_name).await?;
+            assert!(validate_response(response, &query_1_name, target_1_ip_1));
+
+            let response = ttl_lookup(&recursor, &query_2_name).await?;
+            assert!(validate_response(response, &query_2_name, target_2_ip_1));
+
+            // Query the names again after pausing for 2 * the NS record (zone) ttl.
+            // The cache lifetime is derived from the NS record TTL, not the glue
+            // record TTL, so we must wait past zone_ttl for the entry to expire and
+            // force the recursor to re-query the TLD server.  The TLD server will
+            // return a different nameserver on the second query which will in turn
+            // provide different answers to the A queries.
+            let _ = TokioTime::advance(Duration::from_secs((zone_ttl * 2) as u64)).await;
+
+            let response = ttl_lookup(&recursor, &query_1_name).await?;
+            assert!(validate_response(response, &query_1_name, target_1_ip_2));
+
+            let response = ttl_lookup(&recursor, &query_2_name).await?;
+            assert!(validate_response(response, &query_2_name, target_2_ip_2));
+
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn name_server_cache_ttl_glue_off_domain() -> Result<(), NetError> {
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            let query_1_name = Name::from_ascii("host.hickory-dns.testing.")?;
+            let query_2_name = Name::from_ascii("host2.hickory-dns.testing.")?;
+
+            let target_1_ip_1 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1));
+            let target_1_ip_2 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2));
+            let target_2_ip_1 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1));
+            let target_2_ip_2 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2));
+
+            let zone_ttl = 60;
+            let ns_ttl = 15;
+
+            assert!(zone_ttl > ns_ttl * 2); // test pre-requisite
+            // Use ns.otherdomain.testing. as the authoritative name server for this test.
+            let recursor = ns_cache_test_fixture(zone_ttl, ns_ttl, TtlConfig::default(), true)?;
+
+            let response = ttl_lookup(&recursor, &query_1_name).await?;
+            assert!(validate_response(response, &query_1_name, target_1_ip_1));
+
+            let response = ttl_lookup(&recursor, &query_2_name).await?;
+            assert!(validate_response(response, &query_2_name, target_2_ip_1));
+
+            // Query the names again after pausing for 2 * the ns record ttl, which should
+            // force the recursor to discard the cached zone and query again.  The TLD
+            // server will return a different nameserver on the second query which will
+            // in turn provide different answers to the A queries.
+            let _ = TokioTime::advance(Duration::from_secs((ns_ttl * 2) as u64)).await;
+
+            let response = ttl_lookup(&recursor, &query_1_name).await?;
+            assert!(validate_response(response, &query_1_name, target_1_ip_2));
+
+            let response = ttl_lookup(&recursor, &query_2_name).await?;
+            assert!(validate_response(response, &query_2_name, target_2_ip_2));
+
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ns_pool_zone_name_test() -> Result<(), NetError> {
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+
+            let query_name = Name::from_ascii("host.hickory-dns.testing.")?;
+            let nx_query_name = Name::from_ascii("invalid.hickory-dns.testing.")?;
+            let delegated_query_name = Name::from_ascii("host.delegated.hickory-dns.testing.")?;
+            let ent_query_name = Name::from_ascii("ent.hickory-dns.testing.")?;
+            let ent_delegated_query_name =
+                Name::from_ascii("host.delegated.ent.hickory-dns.testing.")?;
+
+            let tld_zone = Name::from_ascii("testing.")?;
+            let tld_ns = Name::from_ascii("testing.testing.")?;
+            let leaf_zone = Name::from_ascii("hickory-dns.testing.")?;
+            let leaf_ns = Name::from_ascii("ns.hickory-dns.testing.")?;
+            let delegated_leaf_zone = Name::from_ascii("delegated.hickory-dns.testing.")?;
+            let delegated_leaf_ns = Name::from_ascii("ns.delegated.hickory-dns.testing.")?;
+            let ent_delegated_leaf_zone = Name::from_ascii("delegated.ent.hickory-dns.testing.")?;
+            let ent_delegated_leaf_ns = Name::from_ascii("ns.delegated.ent.hickory-dns.testing.")?;
+
+            let responses = vec![
+                MockRecord::ns(ROOT_IP, &tld_zone, &tld_ns),
+                MockRecord::a(ROOT_IP, &tld_ns, TLD_IP)
+                    .with_query_name(&tld_zone)
+                    .with_query_type(RecordType::NS)
+                    .with_section(MockResponseSection::Additional),
+                MockRecord::ns(TLD_IP, &leaf_zone, &leaf_ns),
+                MockRecord::a(TLD_IP, &leaf_ns, LEAF_IP)
+                    .with_query_name(&leaf_zone)
+                    .with_query_type(RecordType::NS)
+                    .with_section(MockResponseSection::Additional),
+                MockRecord::ns(LEAF_IP, &delegated_leaf_zone, &delegated_leaf_ns),
+                MockRecord::a(LEAF_IP, &delegated_leaf_ns, DELEGATED_LEAF_IP)
+                    .with_query_name(&delegated_leaf_zone)
+                    .with_query_type(RecordType::NS)
+                    .with_section(MockResponseSection::Additional),
+                MockRecord::ns(LEAF_IP, &ent_delegated_leaf_zone, &ent_delegated_leaf_ns),
+                MockRecord::a(LEAF_IP, &ent_delegated_leaf_ns, ENT_DELEGATED_LEAF_IP)
+                    .with_query_name(&ent_delegated_leaf_zone)
+                    .with_query_type(RecordType::NS)
+                    .with_section(MockResponseSection::Additional),
+                MockRecord::a(LEAF_IP, &query_name, LEAF_IP),
+                MockRecord::a(LEAF_IP, &ent_query_name, LEAF_IP),
+                MockRecord::a(DELEGATED_LEAF_IP, &delegated_query_name, DELEGATED_LEAF_IP),
+                MockRecord::a(
+                    ENT_DELEGATED_LEAF_IP,
+                    &ent_delegated_query_name,
+                    ENT_DELEGATED_LEAF_IP,
+                ),
+            ];
+
+            let recursor_no_cache = Recursor::with_options(
+                &[ROOT_IP],
+                RecursorOptions {
+                    deny_server: Vec::new(),
+                    ns_cache_size: 1,
+                    ..RecursorOptions::default()
+                },
+                MockProvider::new(MockNetworkHandler::new(responses.clone())),
+            )?;
+
+            let recursor_cache = Recursor::with_options(
+                &[ROOT_IP],
+                RecursorOptions {
+                    deny_server: Vec::new(),
+                    ns_cache_size: 1024,
+                    ..RecursorOptions::default()
+                },
+                MockProvider::new(MockNetworkHandler::new(responses.clone())),
+            )?;
+
+            for recursor in [recursor_no_cache, recursor_cache] {
+                assert_eq!(
+                    get_zone_name(&recursor, &query_name).await?,
+                    Some(leaf_zone.clone())
+                );
+                assert_eq!(
+                    get_zone_name(&recursor, &leaf_zone).await?,
+                    Some(leaf_zone.clone())
+                );
+                assert_eq!(
+                    get_zone_name(&recursor, &nx_query_name).await?,
+                    Some(leaf_zone.clone())
+                );
+                assert_eq!(
+                    get_zone_name(&recursor, &delegated_query_name).await?,
+                    Some(delegated_leaf_zone.clone())
+                );
+                assert_eq!(
+                    get_zone_name(&recursor, &ent_query_name).await?,
+                    Some(leaf_zone.clone())
+                );
+                assert_eq!(
+                    get_zone_name(&recursor, &ent_delegated_query_name).await?,
+                    Some(ent_delegated_leaf_zone.clone())
+                );
+
+                // Sanity check - IPs are correct
+                assert!(validate_response(
+                    ttl_lookup(&recursor, &query_name).await?,
+                    &query_name,
+                    LEAF_IP
+                ));
+                assert!(validate_response(
+                    ttl_lookup(&recursor, &delegated_query_name).await?,
+                    &delegated_query_name,
+                    DELEGATED_LEAF_IP
+                ));
+                assert!(validate_response(
+                    ttl_lookup(&recursor, &ent_delegated_query_name).await?,
+                    &ent_delegated_query_name,
+                    ENT_DELEGATED_LEAF_IP
+                ));
+            }
+
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn not_fully_qualified_domain_name_in_query() -> Result<(), NetError> {
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+
+            let j_root_servers_net_ip = IpAddr::from([192, 58, 128, 30]);
+            let recursor = Recursor::with_options(
+                &[j_root_servers_net_ip],
+                RecursorOptions::default(),
+                TokioRuntimeProvider::default(),
+            )?;
+
+            let name = Name::from_ascii("example.com")?;
+            assert!(!name.is_fqdn());
+            let query = Query::new(name, RecordType::A);
+            let res = recursor
+                .resolve(query, Instant::now(), false)
+                .await
+                .unwrap_err();
+            assert!(res.to_string().contains("fully qualified"));
+
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn cache_negative_responses() -> Result<(), NetError> {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let exists_name = Name::from_ascii("exists.hickory-dns.testing.")?;
-    let no_exist_name = Name::from_ascii("doesnotexist.hickory-dns.testing.")?;
+            let exists_name = Name::from_ascii("exists.hickory-dns.testing.")?;
+            let no_exist_name = Name::from_ascii("doesnotexist.hickory-dns.testing.")?;
 
-    let tld_zone = Name::from_ascii("testing.")?;
-    let tld_ns = Name::from_ascii("testing.testing.")?;
-    let leaf_zone = Name::from_ascii("hickory-dns.testing.")?;
-    let leaf_ns = Name::from_ascii("ns.hickory-dns.testing.")?;
+            let tld_zone = Name::from_ascii("testing.")?;
+            let tld_ns = Name::from_ascii("testing.testing.")?;
+            let leaf_zone = Name::from_ascii("hickory-dns.testing.")?;
+            let leaf_ns = Name::from_ascii("ns.hickory-dns.testing.")?;
 
-    let responses = vec![
-        MockRecord::ns(ROOT_IP, &tld_zone, &tld_ns),
-        MockRecord::a(ROOT_IP, &tld_ns, TLD_IP)
-            .with_query_name(&tld_zone)
-            .with_query_type(RecordType::NS)
-            .with_section(MockResponseSection::Additional),
-        MockRecord::ns(TLD_IP, &leaf_zone, &leaf_ns),
-        MockRecord::a(TLD_IP, &leaf_ns, LEAF_IP)
-            .with_query_name(&leaf_zone)
-            .with_query_type(RecordType::NS)
-            .with_section(MockResponseSection::Additional),
-        MockRecord::a(LEAF_IP, &exists_name, LEAF_IP),
-        MockRecord::soa(LEAF_IP, &leaf_ns, &leaf_zone, &leaf_ns)
-            .with_query_name(&no_exist_name)
-            .with_query_type(RecordType::A)
-            .with_ttl(3600),
-        MockRecord::soa(LEAF_IP, &leaf_ns, &leaf_zone, &leaf_ns)
-            .with_query_name(&no_exist_name)
-            .with_query_type(RecordType::NS)
-            .with_ttl(3600),
-    ];
+            let responses = vec![
+                MockRecord::ns(ROOT_IP, &tld_zone, &tld_ns),
+                MockRecord::a(ROOT_IP, &tld_ns, TLD_IP)
+                    .with_query_name(&tld_zone)
+                    .with_query_type(RecordType::NS)
+                    .with_section(MockResponseSection::Additional),
+                MockRecord::ns(TLD_IP, &leaf_zone, &leaf_ns),
+                MockRecord::a(TLD_IP, &leaf_ns, LEAF_IP)
+                    .with_query_name(&leaf_zone)
+                    .with_query_type(RecordType::NS)
+                    .with_section(MockResponseSection::Additional),
+                MockRecord::a(LEAF_IP, &exists_name, LEAF_IP),
+                MockRecord::soa(LEAF_IP, &leaf_ns, &leaf_zone, &leaf_ns)
+                    .with_query_name(&no_exist_name)
+                    .with_query_type(RecordType::A)
+                    .with_ttl(3600),
+                MockRecord::soa(LEAF_IP, &leaf_ns, &leaf_zone, &leaf_ns)
+                    .with_query_name(&no_exist_name)
+                    .with_query_type(RecordType::NS)
+                    .with_ttl(3600),
+            ];
 
-    let provider = MockProvider::new(MockNetworkHandler::new(responses));
-    let recursor = Recursor::with_options(
-        &[ROOT_IP],
-        RecursorOptions {
-            deny_server: Vec::new(), // We use addresses in the default deny filters.
-            ..RecursorOptions::default()
-        },
-        provider.clone(),
-    )?;
+            let provider = MockProvider::new(MockNetworkHandler::new(responses));
+            let recursor = Recursor::with_options(
+                &[ROOT_IP],
+                RecursorOptions {
+                    deny_server: Vec::new(), // We use addresses in the default deny filters.
+                    ..RecursorOptions::default()
+                },
+                provider.clone(),
+            )?;
 
-    for _ in 0..2 {
-        let response = recursor
-            .resolve(
-                Query::new(no_exist_name.clone(), RecordType::A),
-                Instant::now(),
-                false,
-            )
-            .await;
-        assert!(response.is_err());
+            for _ in 0..2 {
+                let response = recursor
+                    .resolve(
+                        Query::new(no_exist_name.clone(), RecordType::A),
+                        Instant::now(),
+                        false,
+                    )
+                    .await;
+                assert!(response.is_err());
 
-        assert_eq!(
-            provider
-                .queries(&LEAF_IP)
-                .iter()
-                .filter(|x| x.name == no_exist_name && x.query_type == RecordType::A)
-                .count(),
-            1,
-        );
-    }
+                assert_eq!(
+                    provider
+                        .queries(&LEAF_IP)
+                        .iter()
+                        .filter(|x| x.name == no_exist_name && x.query_type == RecordType::A)
+                        .count(),
+                    1,
+                );
+            }
 
-    Ok(())
+            Ok(())
+        })
+        .await
 }
 
 #[test]
@@ -806,6 +849,7 @@ mod metrics {
 
         with_local_recorder(&recorder, || {
             let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+            let local = tokio::task::LocalSet::new();
 
             let tld_zone = Name::from_ascii("testing.").unwrap();
             let tld_ns = Name::from_ascii("testing.testing.").unwrap();
@@ -845,7 +889,7 @@ mod metrics {
             )
             .unwrap();
 
-            runtime.block_on(async {
+            runtime.block_on(local.run_until(async {
                 for _ in 0..3 {
                     let response = recursor
                         .resolve(
@@ -857,7 +901,7 @@ mod metrics {
                         .unwrap();
                     assert_eq!(response.response_code, ResponseCode::NoError);
                 }
-            });
+            }));
         });
 
         #[allow(clippy::mutable_key_type)]

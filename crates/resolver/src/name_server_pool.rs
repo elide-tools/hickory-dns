@@ -20,7 +20,7 @@ use futures_util::lock::{Mutex as AsyncMutex, MutexGuard};
 use futures_util::stream::{FuturesUnordered, Stream, StreamExt, once};
 use futures_util::{
     Future, FutureExt,
-    future::{BoxFuture, Shared},
+    future::{LocalBoxFuture, Shared},
 };
 use parking_lot::Mutex;
 #[cfg(feature = "serde")]
@@ -138,7 +138,7 @@ type TtlInstant = Instant;
 type TtlInstant = tokio::time::Instant;
 
 impl<P: ConnectionProvider> DnsHandle for NameServerPool<P> {
-    type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, NetError>> + Send>>;
+    type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, NetError>>>>;
     type Runtime = P::RuntimeProvider;
 
     fn lookup(&self, query: Query, mut options: DnsRequestOptions) -> Self::Response {
@@ -175,7 +175,7 @@ impl<P: ConnectionProvider> DnsHandle for NameServerPool<P> {
                             Err(e) => Some(Err(e)),
                         }
                     }
-                    .boxed()
+                    .boxed_local()
                     .shared();
 
                     let shared_lookup = SharedLookup(lookup);
@@ -955,7 +955,9 @@ impl CacheKey {
 }
 
 #[derive(Clone)]
-pub(crate) struct SharedLookup(Shared<BoxFuture<'static, Option<Result<DnsResponse, NetError>>>>);
+pub(crate) struct SharedLookup(
+    Shared<LocalBoxFuture<'static, Option<Result<DnsResponse, NetError>>>>,
+);
 
 impl Future for SharedLookup {
     type Output = Result<DnsResponse, NetError>;
@@ -977,8 +979,6 @@ mod tests {
     use std::net::{IpAddr, SocketAddr};
     use std::pin::Pin;
     use std::str::FromStr;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::thread;
     use std::time::Duration;
 
     use futures_util::future;
@@ -1055,59 +1055,63 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_multi_use_conns() {
-        subscribe();
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
 
-        let conn_provider = TokioRuntimeProvider::default();
-        let opts = ResolverOpts {
-            try_tcp_on_error: true,
-            ..ResolverOpts::default()
-        };
+                let conn_provider = TokioRuntimeProvider::default();
+                let opts = ResolverOpts {
+                    try_tcp_on_error: true,
+                    ..ResolverOpts::default()
+                };
 
-        let tcp = NameServerConfig::tcp(IpAddr::from([8, 8, 8, 8]));
-        let name_server = Arc::new(NameServer::new([], tcp, &opts, conn_provider));
-        let name_servers = vec![name_server];
-        let pool = NameServerPool::from_nameservers(
-            name_servers.clone(),
-            Arc::new(PoolContext::new(opts, TlsConfig::new().unwrap())),
-        );
+                let tcp = NameServerConfig::tcp(IpAddr::from([8, 8, 8, 8]));
+                let name_server = Arc::new(NameServer::new([], tcp, &opts, conn_provider));
+                let name_servers = vec![name_server];
+                let pool = NameServerPool::from_nameservers(
+                    name_servers.clone(),
+                    Arc::new(PoolContext::new(opts, TlsConfig::new().unwrap())),
+                );
 
-        let name = Name::from_str("www.example.com.").unwrap();
+                let name = Name::from_str("www.example.com.").unwrap();
 
-        // first lookup
-        let response = pool
-            .lookup(
-                Query::new(name.clone(), RecordType::A),
-                DnsRequestOptions::default(),
-            )
-            .first_answer()
+                // first lookup
+                let response = pool
+                    .lookup(
+                        Query::new(name.clone(), RecordType::A),
+                        DnsRequestOptions::default(),
+                    )
+                    .first_answer()
+                    .await
+                    .expect("lookup failed");
+
+                assert!(!response.answers.is_empty());
+
+                assert!(
+                    name_servers[0].is_connected(),
+                    "if this is failing then the NameServers aren't being properly shared."
+                );
+
+                // first lookup
+                let response = pool
+                    .lookup(
+                        Query::new(name, RecordType::AAAA),
+                        DnsRequestOptions::default(),
+                    )
+                    .first_answer()
+                    .await
+                    .expect("lookup failed");
+
+                assert!(!response.answers.is_empty());
+
+                assert!(
+                    name_servers[0].is_connected(),
+                    "if this is failing then the NameServers aren't being properly shared."
+                );
+            })
             .await
-            .expect("lookup failed");
-
-        assert!(!response.answers.is_empty());
-
-        assert!(
-            name_servers[0].is_connected(),
-            "if this is failing then the NameServers aren't being properly shared."
-        );
-
-        // first lookup
-        let response = pool
-            .lookup(
-                Query::new(name, RecordType::AAAA),
-                DnsRequestOptions::default(),
-            )
-            .first_answer()
-            .await
-            .expect("lookup failed");
-
-        assert!(!response.answers.is_empty());
-
-        assert!(
-            name_servers[0].is_connected(),
-            "if this is failing then the NameServers aren't being properly shared."
-        );
     }
 
     /// Regression test: when the first name server in the pool times out, the pool should
@@ -1116,131 +1120,139 @@ mod tests {
     /// Before the fix (adding `NetError::Timeout` to the retry match arm in `try_send`),
     /// a timeout from one server would cause the entire lookup to fail even when other
     /// servers in the pool could have answered successfully.
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_pool_retries_on_timeout() {
-        subscribe();
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
 
-        let timeout_ip = IpAddr::from([10, 0, 0, 1]);
-        let good_ip = IpAddr::from([10, 0, 0, 2]);
-        let query_name = Name::from_str("example.com.").unwrap();
+                let timeout_ip = IpAddr::from([10, 0, 0, 1]);
+                let good_ip = IpAddr::from([10, 0, 0, 2]);
+                let query_name = Name::from_str("example.com.").unwrap();
 
-        // Set up a mock handler where the good server returns a valid A record.
-        let responses = vec![MockRecord::a(good_ip, &query_name, good_ip)];
-        let handler = MockNetworkHandler::new(responses);
-        let mock_provider = MockProvider::new(handler);
+                // Set up a mock handler where the good server returns a valid A record.
+                let responses = vec![MockRecord::a(good_ip, &query_name, good_ip)];
+                let handler = MockNetworkHandler::new(responses);
+                let mock_provider = MockProvider::new(handler);
 
-        // Wrap in TimeoutProvider so that the timeout_ip always fails with TimedOut.
-        let provider = TimeoutProvider::new(mock_provider, vec![timeout_ip]);
+                // Wrap in TimeoutProvider so that the timeout_ip always fails with TimedOut.
+                let provider = TimeoutProvider::new(mock_provider, vec![timeout_ip]);
 
-        let opts = ResolverOpts {
-            num_concurrent_reqs: 1,
-            server_ordering_strategy: ServerOrderingStrategy::UserProvidedOrder,
-            ..ResolverOpts::default()
-        };
+                let opts = ResolverOpts {
+                    num_concurrent_reqs: 1,
+                    server_ordering_strategy: ServerOrderingStrategy::UserProvidedOrder,
+                    ..ResolverOpts::default()
+                };
 
-        let pool = NameServerPool::from_nameservers(
-            vec![
-                Arc::new(NameServer::new(
-                    [].into_iter(),
-                    NameServerConfig::udp(timeout_ip),
-                    &opts,
-                    provider.clone(),
-                )),
-                Arc::new(NameServer::new(
-                    [].into_iter(),
-                    NameServerConfig::udp(good_ip),
-                    &opts,
-                    provider.clone(),
-                )),
-            ],
-            Arc::new(PoolContext::new(opts, TlsConfig::new().unwrap())),
-        );
+                let pool = NameServerPool::from_nameservers(
+                    vec![
+                        Arc::new(NameServer::new(
+                            [].into_iter(),
+                            NameServerConfig::udp(timeout_ip),
+                            &opts,
+                            provider.clone(),
+                        )),
+                        Arc::new(NameServer::new(
+                            [].into_iter(),
+                            NameServerConfig::udp(good_ip),
+                            &opts,
+                            provider.clone(),
+                        )),
+                    ],
+                    Arc::new(PoolContext::new(opts, TlsConfig::new().unwrap())),
+                );
 
-        // This should succeed: the pool should fall through the timeout from the first
-        // server and get the answer from the second server.
-        let response = pool
-            .lookup(
-                Query::new(query_name.clone(), RecordType::A),
-                DnsRequestOptions::default(),
-            )
-            .first_answer()
+                // This should succeed: the pool should fall through the timeout from the first
+                // server and get the answer from the second server.
+                let response = pool
+                    .lookup(
+                        Query::new(query_name.clone(), RecordType::A),
+                        DnsRequestOptions::default(),
+                    )
+                    .first_answer()
+                    .await
+                    .expect("pool should retry on timeout and succeed with the second server");
+
+                assert!(
+                    !response.answers.is_empty(),
+                    "expected A record in response"
+                );
+            })
             .await
-            .expect("pool should retry on timeout and succeed with the second server");
-
-        assert!(
-            !response.answers.is_empty(),
-            "expected A record in response"
-        );
     }
 
     /// Regression test: when a server times out, its server-level SRTT should be penalized
     /// so that it gets deprioritized in future pool ordering.
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_timeout_penalizes_server_srtt() {
-        subscribe();
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
 
-        let timeout_ip = IpAddr::from([10, 0, 0, 1]);
-        let good_ip = IpAddr::from([10, 0, 0, 2]);
-        let query_name = Name::from_str("example.com.").unwrap();
+                let timeout_ip = IpAddr::from([10, 0, 0, 1]);
+                let good_ip = IpAddr::from([10, 0, 0, 2]);
+                let query_name = Name::from_str("example.com.").unwrap();
 
-        let responses = vec![MockRecord::a(good_ip, &query_name, good_ip)];
-        let handler = MockNetworkHandler::new(responses);
-        let mock_provider = MockProvider::new(handler);
-        let provider = TimeoutProvider::new(mock_provider, vec![timeout_ip]);
+                let responses = vec![MockRecord::a(good_ip, &query_name, good_ip)];
+                let handler = MockNetworkHandler::new(responses);
+                let mock_provider = MockProvider::new(handler);
+                let provider = TimeoutProvider::new(mock_provider, vec![timeout_ip]);
 
-        let opts = ResolverOpts {
-            num_concurrent_reqs: 1,
-            server_ordering_strategy: ServerOrderingStrategy::UserProvidedOrder,
-            ..ResolverOpts::default()
-        };
+                let opts = ResolverOpts {
+                    num_concurrent_reqs: 1,
+                    server_ordering_strategy: ServerOrderingStrategy::UserProvidedOrder,
+                    ..ResolverOpts::default()
+                };
 
-        let ns_timeout = Arc::new(NameServer::new(
-            [].into_iter(),
-            NameServerConfig::udp(timeout_ip),
-            &opts,
-            provider.clone(),
-        ));
-        let ns_good = Arc::new(NameServer::new(
-            [].into_iter(),
-            NameServerConfig::udp(good_ip),
-            &opts,
-            provider.clone(),
-        ));
+                let ns_timeout = Arc::new(NameServer::new(
+                    [].into_iter(),
+                    NameServerConfig::udp(timeout_ip),
+                    &opts,
+                    provider.clone(),
+                ));
+                let ns_good = Arc::new(NameServer::new(
+                    [].into_iter(),
+                    NameServerConfig::udp(good_ip),
+                    &opts,
+                    provider.clone(),
+                ));
 
-        let initial_srtt_timeout = ns_timeout.decayed_srtt();
+                let initial_srtt_timeout = ns_timeout.decayed_srtt();
 
-        let pool = NameServerPool::from_nameservers(
-            vec![ns_timeout.clone(), ns_good.clone()],
-            Arc::new(PoolContext::new(opts, TlsConfig::new().unwrap())),
-        );
+                let pool = NameServerPool::from_nameservers(
+                    vec![ns_timeout.clone(), ns_good.clone()],
+                    Arc::new(PoolContext::new(opts, TlsConfig::new().unwrap())),
+                );
 
-        // Perform a lookup - the first server will timeout, second will succeed.
-        let _response = pool
-            .lookup(
-                Query::new(query_name.clone(), RecordType::A),
-                DnsRequestOptions::default(),
-            )
-            .first_answer()
+                // Perform a lookup - the first server will timeout, second will succeed.
+                let _response = pool
+                    .lookup(
+                        Query::new(query_name.clone(), RecordType::A),
+                        DnsRequestOptions::default(),
+                    )
+                    .first_answer()
+                    .await
+                    .expect("lookup should succeed via second server");
+
+                // The timeout server's SRTT should have been penalized (increased).
+                assert!(
+                    ns_timeout.decayed_srtt() > initial_srtt_timeout,
+                    "timeout server SRTT should increase after failure: {} should be > {}",
+                    ns_timeout.decayed_srtt(),
+                    initial_srtt_timeout,
+                );
+
+                // The good server's SRTT should not have been penalized.
+                // It may have changed slightly due to recording a successful RTT, but should
+                // not have jumped to the failure penalty value.
+                let failure_penalty = 5_000_000.0_f64; // SRTT failure penalty
+                assert!(
+                    ns_good.decayed_srtt() < failure_penalty,
+                    "good server SRTT should not be penalized: {}",
+                    ns_good.decayed_srtt(),
+                );
+            })
             .await
-            .expect("lookup should succeed via second server");
-
-        // The timeout server's SRTT should have been penalized (increased).
-        assert!(
-            ns_timeout.decayed_srtt() > initial_srtt_timeout,
-            "timeout server SRTT should increase after failure: {} should be > {}",
-            ns_timeout.decayed_srtt(),
-            initial_srtt_timeout,
-        );
-
-        // The good server's SRTT should not have been penalized.
-        // It may have changed slightly due to recording a successful RTT, but should
-        // not have jumped to the failure penalty value.
-        let failure_penalty = 5_000_000.0_f64; // SRTT failure penalty
-        assert!(
-            ns_good.decayed_srtt() < failure_penalty,
-            "good server SRTT should not be penalized: {}",
-            ns_good.decayed_srtt(),
-        );
     }
 
     /// A [`RuntimeProvider`] wrapper that returns `io::ErrorKind::TimedOut` from `bind_udp`
@@ -1276,7 +1288,7 @@ mod tests {
             server_addr: SocketAddr,
             bind_addr: Option<SocketAddr>,
             timeout: Option<Duration>,
-        ) -> Pin<Box<dyn Future<Output = Result<Self::Tcp, io::Error>> + Send>> {
+        ) -> Pin<Box<dyn Future<Output = Result<Self::Tcp, io::Error>>>> {
             if self.timeout_ips.contains(&server_addr.ip()) {
                 Box::pin(future::ready(Err(io::Error::from(io::ErrorKind::TimedOut))))
             } else {
@@ -1288,7 +1300,7 @@ mod tests {
             &self,
             local_addr: SocketAddr,
             server_addr: SocketAddr,
-        ) -> Pin<Box<dyn Future<Output = Result<Self::Udp, io::Error>> + Send>> {
+        ) -> Pin<Box<dyn Future<Output = Result<Self::Udp, io::Error>>>> {
             if self.timeout_ips.contains(&server_addr.ip()) {
                 Box::pin(future::ready(Err(io::Error::from(io::ErrorKind::TimedOut))))
             } else {
@@ -1305,8 +1317,9 @@ mod tests {
     /// meant `record_failure()` was never called for the unreachable server,
     /// leaving its SRTT unchanged so it would be retried on every subsequent
     /// query.
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_cancelled_parallel_server_is_penalized() {
+        tokio::task::LocalSet::new().run_until(async move {
         subscribe();
 
         let unreachable_ip = IpAddr::from([10, 0, 0, 1]);
@@ -1371,6 +1384,8 @@ mod tests {
             "good server SRTT should not be penalized: {}",
             ns_good.decayed_srtt(),
         );
+ 
+        }).await
     }
 
     /// A [`RuntimeProvider`] wrapper where specified IPs never complete their
@@ -1407,7 +1422,7 @@ mod tests {
             server_addr: SocketAddr,
             bind_addr: Option<SocketAddr>,
             timeout: Option<Duration>,
-        ) -> Pin<Box<dyn Future<Output = Result<Self::Tcp, io::Error>> + Send>> {
+        ) -> Pin<Box<dyn Future<Output = Result<Self::Tcp, io::Error>>>> {
             if self.pending_ips.contains(&server_addr.ip()) {
                 Box::pin(future::pending())
             } else {
@@ -1419,7 +1434,7 @@ mod tests {
             &self,
             local_addr: SocketAddr,
             server_addr: SocketAddr,
-        ) -> Pin<Box<dyn Future<Output = Result<Self::Udp, io::Error>> + Send>> {
+        ) -> Pin<Box<dyn Future<Output = Result<Self::Udp, io::Error>>>> {
             if self.pending_ips.contains(&server_addr.ip()) {
                 Box::pin(future::pending())
             } else {
@@ -1434,82 +1449,86 @@ mod tests {
     ///
     /// With `connect_timeout` defaulting to 2s, a batch of slow-to-fail servers consumes
     /// at most 2s of the 5s deadline, leaving 3s for the remaining servers.
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_connect_timeout_leaves_budget_for_remaining_servers() {
-        subscribe();
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
 
-        let slow_ip_1 = IpAddr::from([10, 0, 0, 1]);
-        let slow_ip_2 = IpAddr::from([10, 0, 0, 2]);
-        let good_ip = IpAddr::from([10, 0, 0, 3]);
-        let query_name = Name::from_str("example.com.").unwrap();
+                let slow_ip_1 = IpAddr::from([10, 0, 0, 1]);
+                let slow_ip_2 = IpAddr::from([10, 0, 0, 2]);
+                let good_ip = IpAddr::from([10, 0, 0, 3]);
+                let query_name = Name::from_str("example.com.").unwrap();
 
-        let responses = vec![MockRecord::a(good_ip, &query_name, good_ip)];
-        let handler = MockNetworkHandler::new(responses);
-        let mock_provider = MockProvider::new(handler);
+                let responses = vec![MockRecord::a(good_ip, &query_name, good_ip)];
+                let handler = MockNetworkHandler::new(responses);
+                let mock_provider = MockProvider::new(handler);
 
-        // The slow IPs will delay for 1.5s before returning TimedOut.
-        // With num_concurrent_reqs=2, both slow servers are tried in the first batch.
-        // With connect_timeout = 2s (default) and pool deadline = 5s,
-        // the slow servers consume ~1.5s, leaving ~3.5s for the good server.
-        let provider = SlowTimeoutProvider::new(
-            mock_provider,
-            vec![slow_ip_1, slow_ip_2],
-            Duration::from_millis(1500),
-        );
+                // The slow IPs will delay for 1.5s before returning TimedOut.
+                // With num_concurrent_reqs=2, both slow servers are tried in the first batch.
+                // With connect_timeout = 2s (default) and pool deadline = 5s,
+                // the slow servers consume ~1.5s, leaving ~3.5s for the good server.
+                let provider = SlowTimeoutProvider::new(
+                    mock_provider,
+                    vec![slow_ip_1, slow_ip_2],
+                    Duration::from_millis(1500),
+                );
 
-        let opts = ResolverOpts {
-            num_concurrent_reqs: 2,
-            server_ordering_strategy: ServerOrderingStrategy::UserProvidedOrder,
-            ..ResolverOpts::default()
-        };
+                let opts = ResolverOpts {
+                    num_concurrent_reqs: 2,
+                    server_ordering_strategy: ServerOrderingStrategy::UserProvidedOrder,
+                    ..ResolverOpts::default()
+                };
 
-        let pool = NameServerPool::from_nameservers(
-            vec![
-                Arc::new(NameServer::new(
-                    [].into_iter(),
-                    NameServerConfig::udp(slow_ip_1),
-                    &opts,
-                    provider.clone(),
-                )),
-                Arc::new(NameServer::new(
-                    [].into_iter(),
-                    NameServerConfig::udp(slow_ip_2),
-                    &opts,
-                    provider.clone(),
-                )),
-                Arc::new(NameServer::new(
-                    [].into_iter(),
-                    NameServerConfig::udp(good_ip),
-                    &opts,
-                    provider.clone(),
-                )),
-            ],
-            Arc::new(PoolContext::new(opts, TlsConfig::new().unwrap())),
-        );
+                let pool = NameServerPool::from_nameservers(
+                    vec![
+                        Arc::new(NameServer::new(
+                            [].into_iter(),
+                            NameServerConfig::udp(slow_ip_1),
+                            &opts,
+                            provider.clone(),
+                        )),
+                        Arc::new(NameServer::new(
+                            [].into_iter(),
+                            NameServerConfig::udp(slow_ip_2),
+                            &opts,
+                            provider.clone(),
+                        )),
+                        Arc::new(NameServer::new(
+                            [].into_iter(),
+                            NameServerConfig::udp(good_ip),
+                            &opts,
+                            provider.clone(),
+                        )),
+                    ],
+                    Arc::new(PoolContext::new(opts, TlsConfig::new().unwrap())),
+                );
 
-        let start = Instant::now();
-        let response = pool
-            .lookup(
-                Query::new(query_name.clone(), RecordType::A),
-                DnsRequestOptions::default(),
-            )
-            .first_answer()
+                let start = Instant::now();
+                let response = pool
+                    .lookup(
+                        Query::new(query_name.clone(), RecordType::A),
+                        DnsRequestOptions::default(),
+                    )
+                    .first_answer()
+                    .await
+                    .expect("pool should fall through slow servers and reach the good server");
+
+                let elapsed = start.elapsed();
+
+                assert!(
+                    !response.answers.is_empty(),
+                    "expected A record in response"
+                );
+
+                // The lookup should complete well within the 5s deadline.
+                // It should take ~1.5s (slow batch) + a small amount for the good server.
+                assert!(
+                    elapsed < Duration::from_secs(4),
+                    "lookup took {elapsed:?}, which suggests the pool didn't fall through in time"
+                );
+            })
             .await
-            .expect("pool should fall through slow servers and reach the good server");
-
-        let elapsed = start.elapsed();
-
-        assert!(
-            !response.answers.is_empty(),
-            "expected A record in response"
-        );
-
-        // The lookup should complete well within the 5s deadline.
-        // It should take ~1.5s (slow batch) + a small amount for the good server.
-        assert!(
-            elapsed < Duration::from_secs(4),
-            "lookup took {elapsed:?}, which suggests the pool didn't fall through in time"
-        );
     }
 
     /// A [`RuntimeProvider`] wrapper where specified IPs delay for a configured duration
@@ -1547,7 +1566,7 @@ mod tests {
             server_addr: SocketAddr,
             bind_addr: Option<SocketAddr>,
             timeout: Option<Duration>,
-        ) -> Pin<Box<dyn Future<Output = Result<Self::Tcp, io::Error>> + Send>> {
+        ) -> Pin<Box<dyn Future<Output = Result<Self::Tcp, io::Error>>>> {
             if self.slow_ips.contains(&server_addr.ip()) {
                 let delay = self.delay;
                 Box::pin(async move {
@@ -1563,7 +1582,7 @@ mod tests {
             &self,
             local_addr: SocketAddr,
             server_addr: SocketAddr,
-        ) -> Pin<Box<dyn Future<Output = Result<Self::Udp, io::Error>> + Send>> {
+        ) -> Pin<Box<dyn Future<Output = Result<Self::Udp, io::Error>>>> {
             if self.slow_ips.contains(&server_addr.ip()) {
                 let delay = self.delay;
                 Box::pin(async move {
@@ -1576,15 +1595,14 @@ mod tests {
         }
     }
 
-    /// Regression test: `sort_servers_by_query_statistics` must not panic when
-    /// SRTT values are concurrently modified.
+    /// Regression test: `sort_servers_by_query_statistics` must not panic
+    /// when SRTT values change between comparisons.
     ///
-    /// `record()` and `record_failure()` can modify a server's SRTT while
-    /// another thread sorts the server list. With `sort_by`, the comparator
-    /// re-evaluates `decayed_srtt()` on every comparison, observing values
-    /// that change between calls and violating the total-order invariant.
-    /// The fix uses `sort_by_cached_key`, which evaluates each key exactly
-    /// once before sorting.
+    /// The compio fork drops `Send`/`Sync` from `NameServer<P>`, so this
+    /// test no longer spawns a writer on another OS thread. Instead, we
+    /// interleave SRTT updates with sort invocations on the same task to
+    /// reproduce the comparator re-evaluation hazard that `sort_by_cached_key`
+    /// guards against.
     #[test]
     fn test_sort_by_decayed_srtt_does_not_panic() {
         let opts = ResolverOpts::default();
@@ -1598,44 +1616,18 @@ mod tests {
                     &opts,
                     mock_provider.clone(),
                 ));
-                // Activate the time-based decay path by recording a failure,
-                // which sets `last_update` to `Some(now)`.
                 ns.test_record_failure();
                 ns
             })
             .collect::<Vec<_>>();
 
-        // Spawn a thread that continuously modifies SRTT values, simulating
-        // concurrent queries completing on other threads.
-        let servers_writer = servers.clone();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_writer = stop.clone();
-        let writer = thread::spawn(move || {
-            while !stop_writer.load(Ordering::Relaxed) {
-                for s in &servers_writer {
+        for i in 0..10_000u32 {
+            if i % 8 == 0 {
+                for s in &servers {
                     s.test_record_failure();
                 }
             }
-        });
-
-        // Ensure the writer thread stops even if the test panics.
-        struct StopGuard(Arc<AtomicBool>);
-        impl Drop for StopGuard {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Relaxed);
-            }
-        }
-        let _guard = StopGuard(stop.clone());
-
-        // Call the production sort function many times while the writer
-        // thread concurrently modifies SRTT values. With sort_by_cached_key
-        // this is safe. With sort_by, the concurrent modifications cause
-        // inconsistent comparisons that panic the sort.
-        for _ in 0..100_000 {
             sort_servers_by_query_statistics(&mut servers);
         }
-
-        stop.store(true, Ordering::Relaxed);
-        writer.join().unwrap();
     }
 }

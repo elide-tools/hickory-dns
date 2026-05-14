@@ -33,26 +33,30 @@ use tokio::net::UdpSocket;
 ///    QNAME=host3.example. QTYPE=MX, QCLASS=IN
 ///         the answer will be a "host3.example. IN MX ..."
 /// ```
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn wildcard_synthesis_1() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let (mut client, _server) = setup().await;
+            let (mut client, _server) = setup().await;
 
-    let query_name = Name::parse("host3.example.", None).unwrap();
-    let query_type = RecordType::MX;
-    let response = client
-        .query(query_name.clone(), DNSClass::IN, query_type)
+            let query_name = Name::parse("host3.example.", None).unwrap();
+            let query_type = RecordType::MX;
+            let response = client
+                .query(query_name.clone(), DNSClass::IN, query_type)
+                .await
+                .unwrap();
+            print_response(&response);
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+            assert!(
+                response
+                    .answers
+                    .iter()
+                    .any(|record| record.record_type() == query_type && record.name == query_name)
+            );
+        })
         .await
-        .unwrap();
-    print_response(&response);
-    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
-    assert!(
-        response
-            .answers
-            .iter()
-            .any(|record| record.record_type() == query_type && record.name == query_name)
-    );
 }
 
 /// ```text
@@ -63,22 +67,26 @@ async fn wildcard_synthesis_1() {
 ///         the answer will reflect "no error, but no data"
 ///         because there is no A RR set at '*.example.'
 /// ```
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[ignore = "hickory only checks for one record type during wildcard synthesis (issue #2905)"]
 async fn wildcard_synthesis_2() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let (mut client, _server) = setup().await;
+            let (mut client, _server) = setup().await;
 
-    let query_name = Name::parse("host3.example.", None).unwrap();
-    let query_type = RecordType::A;
-    let response = client
-        .query(query_name.clone(), DNSClass::IN, query_type)
+            let query_name = Name::parse("host3.example.", None).unwrap();
+            let query_type = RecordType::A;
+            let response = client
+                .query(query_name.clone(), DNSClass::IN, query_type)
+                .await
+                .unwrap();
+            print_response(&response);
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+            assert_eq!(response.answers, []);
+        })
         .await
-        .unwrap();
-    print_response(&response);
-    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
-    assert_eq!(response.answers, []);
 }
 
 /// ```text
@@ -90,26 +98,30 @@ async fn wildcard_synthesis_2() {
 ///         because bar.example. does not exist, but the wildcard
 ///         does.
 /// ```
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn wildcard_synthesis_3() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let (mut client, _server) = setup().await;
+            let (mut client, _server) = setup().await;
 
-    let query_name = Name::parse("foo.bar.example.", None).unwrap();
-    let query_type = RecordType::TXT;
-    let response = client
-        .query(query_name.clone(), DNSClass::IN, query_type)
+            let query_name = Name::parse("foo.bar.example.", None).unwrap();
+            let query_type = RecordType::TXT;
+            let response = client
+                .query(query_name.clone(), DNSClass::IN, query_type)
+                .await
+                .unwrap();
+            print_response(&response);
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+            assert!(
+                response
+                    .answers
+                    .iter()
+                    .any(|record| record.record_type() == query_type && record.name == query_name)
+            );
+        })
         .await
-        .unwrap();
-    print_response(&response);
-    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
-    assert!(
-        response
-            .answers
-            .iter()
-            .any(|record| record.record_type() == query_type && record.name == query_name)
-    );
 }
 
 /// ```text
@@ -119,22 +131,26 @@ async fn wildcard_synthesis_3() {
 ///    QNAME=host1.example., QTYPE=MX, QCLASS=IN
 ///         because host1.example. exists
 /// ```
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[ignore = "hickory does not check for blocking names"]
 async fn no_synthesis_1() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let (mut client, _server) = setup().await;
+            let (mut client, _server) = setup().await;
 
-    let query_name = Name::parse("host1.example.", None).unwrap();
-    let query_type = RecordType::MX;
-    let response = client
-        .query(query_name.clone(), DNSClass::IN, query_type)
+            let query_name = Name::parse("host1.example.", None).unwrap();
+            let query_type = RecordType::MX;
+            let response = client
+                .query(query_name.clone(), DNSClass::IN, query_type)
+                .await
+                .unwrap();
+            print_response(&response);
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+            assert_eq!(response.answers, []);
+        })
         .await
-        .unwrap();
-    print_response(&response);
-    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
-    assert_eq!(response.answers, []);
 }
 
 /// ```text
@@ -145,21 +161,25 @@ async fn no_synthesis_1() {
 ///         because sub.*.example. exists
 /// ```
 #[ignore = "hickory does not check for blocking names"]
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn no_synthesis_2() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let (mut client, _server) = setup().await;
+            let (mut client, _server) = setup().await;
 
-    let query_name = Name::parse("sub.*.example.", None).unwrap();
-    let query_type = RecordType::MX;
-    let response = client
-        .query(query_name.clone(), DNSClass::IN, query_type)
+            let query_name = Name::parse("sub.*.example.", None).unwrap();
+            let query_type = RecordType::MX;
+            let response = client
+                .query(query_name.clone(), DNSClass::IN, query_type)
+                .await
+                .unwrap();
+            print_response(&response);
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+            assert_eq!(response.answers, []);
+        })
         .await
-        .unwrap();
-    print_response(&response);
-    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
-    assert_eq!(response.answers, []);
 }
 
 /// ```text
@@ -169,21 +189,25 @@ async fn no_synthesis_2() {
 ///    QNAME=_telnet._tcp.host1.example., QTYPE=SRV, QCLASS=IN
 ///         because _tcp.host1.example. exists (without data)
 /// ```
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn no_synthesis_3() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let (mut client, _server) = setup().await;
+            let (mut client, _server) = setup().await;
 
-    let query_name = Name::parse("_telnet._tcp.host1.example.", None).unwrap();
-    let query_type = RecordType::SRV;
-    let response = client
-        .query(query_name.clone(), DNSClass::IN, query_type)
+            let query_name = Name::parse("_telnet._tcp.host1.example.", None).unwrap();
+            let query_type = RecordType::SRV;
+            let response = client
+                .query(query_name.clone(), DNSClass::IN, query_type)
+                .await
+                .unwrap();
+            print_response(&response);
+            assert_eq!(response.metadata.response_code, ResponseCode::NXDomain);
+            assert_eq!(response.answers, []);
+        })
         .await
-        .unwrap();
-    print_response(&response);
-    assert_eq!(response.metadata.response_code, ResponseCode::NXDomain);
-    assert_eq!(response.answers, []);
 }
 
 /// ```text
@@ -193,28 +217,33 @@ async fn no_synthesis_3() {
 ///    QNAME=host.subdel.example., QTYPE=A, QCLASS=IN
 ///         because subdel.example. exists (and is a zone cut)
 /// ```
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn no_synthesis_4() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let (mut client, _server) = setup().await;
+            let (mut client, _server) = setup().await;
 
-    let query_name = Name::parse("host.subdel.example.", None).unwrap();
-    let query_type = RecordType::A;
-    let response = client
-        .query(query_name.clone(), DNSClass::IN, query_type)
+            let query_name = Name::parse("host.subdel.example.", None).unwrap();
+            let query_type = RecordType::A;
+            let response = client
+                .query(query_name.clone(), DNSClass::IN, query_type)
+                .await
+                .unwrap();
+            print_response(&response);
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+            assert_eq!(response.answers, []);
+            let delegation_name = query_name.base_name();
+            assert!(
+                response
+                    .authorities
+                    .iter()
+                    .any(|record| record.record_type() == RecordType::NS
+                        && record.name == delegation_name)
+            );
+        })
         .await
-        .unwrap();
-    print_response(&response);
-    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
-    assert_eq!(response.answers, []);
-    let delegation_name = query_name.base_name();
-    assert!(
-        response
-            .authorities
-            .iter()
-            .any(|record| record.record_type() == RecordType::NS && record.name == delegation_name)
-    );
 }
 
 /// ```text
@@ -224,22 +253,26 @@ async fn no_synthesis_4() {
 ///    QNAME=ghost.*.example., QTYPE=MX, QCLASS=IN
 ///         because *.example. exists
 /// ```
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[ignore = "hickory does not treat wildcards as blocking themselves"]
 async fn no_synthesis_5() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let (mut client, _server) = setup().await;
+            let (mut client, _server) = setup().await;
 
-    let query_name = Name::parse("ghost.*.example.", None).unwrap();
-    let query_type = RecordType::MX;
-    let response = client
-        .query(query_name.clone(), DNSClass::IN, query_type)
+            let query_name = Name::parse("ghost.*.example.", None).unwrap();
+            let query_type = RecordType::MX;
+            let response = client
+                .query(query_name.clone(), DNSClass::IN, query_type)
+                .await
+                .unwrap();
+            print_response(&response);
+            assert_eq!(response.metadata.response_code, ResponseCode::NXDomain);
+            assert_eq!(response.answers, []);
+        })
         .await
-        .unwrap();
-    print_response(&response);
-    assert_eq!(response.metadata.response_code, ResponseCode::NXDomain);
-    assert_eq!(response.answers, []);
 }
 
 /// ```text
@@ -389,7 +422,7 @@ async fn setup() -> (Client<TokioRuntimeProvider>, Server<Catalog>) {
     // Client setup
     let stream = UdpClientStream::builder(local_addr, TokioRuntimeProvider::new()).build();
     let (client, bg) = Client::from_sender(stream);
-    tokio::spawn(bg);
+    tokio::task::spawn_local(bg);
 
     (client, server)
 }

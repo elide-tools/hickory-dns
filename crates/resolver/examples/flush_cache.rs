@@ -1,9 +1,10 @@
 use hickory_resolver::{Resolver, net::runtime::TokioRuntimeProvider, proto::rr::RData};
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() {
     tracing_subscriber::fmt::init();
-    tokio_main().await;
+    let local = tokio::task::LocalSet::new();
+    local.run_until(tokio_main()).await;
 }
 
 async fn tokio_main() {
@@ -45,7 +46,7 @@ async fn resolve_list(
             let resolver = resolver.clone();
             let future = {
                 let name = name.clone();
-                tokio::spawn(async move { resolver.txt_lookup(name).await })
+                tokio::task::spawn_local(async move { resolver.txt_lookup(name).await })
             };
             (name, future)
         })
@@ -74,9 +75,13 @@ async fn resolve_list(
 
 #[cfg(test)]
 mod tests {
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_flush_cache() {
-        test_support::subscribe();
-        super::tokio_main().await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                test_support::subscribe();
+                super::tokio_main().await;
+            })
+            .await
     }
 }

@@ -38,334 +38,374 @@ use tracing::Dispatch;
 use tracing_subscriber::layer::SubscriberExt;
 
 /// Based on RFC 5155 section B.1.
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn name_error() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let (key, public_key) = generate_key();
-    let catalog = example_zone_catalog(key);
-    let (mut client, _honest_server) = setup_dnssec_client_server(catalog, &public_key).await;
+            let (key, public_key) = generate_key();
+            let catalog = example_zone_catalog(key);
+            let (mut client, _honest_server) =
+                setup_dnssec_client_server(catalog, &public_key).await;
 
-    let query_name = Name::parse("a.c.x.w.example.", None).unwrap();
-    let query_type = RecordType::A;
-    let response = client
-        .query(query_name.clone(), DNSClass::IN, query_type)
+            let query_name = Name::parse("a.c.x.w.example.", None).unwrap();
+            let query_type = RecordType::A;
+            let response = client
+                .query(query_name.clone(), DNSClass::IN, query_type)
+                .await
+                .unwrap();
+            print_response(&response);
+            assert_eq!(response.metadata.response_code, ResponseCode::NXDomain);
+
+            let dnskey_response = fetch_dnskey(&mut client).await;
+
+            // Covers "next closer" name.
+            test_exclude_nsec3(
+                &query_name,
+                query_type,
+                &response,
+                &dnskey_response,
+                "0p9mhaveqvm6t7vbl5lop2u3t2rp3tom",
+            )
+            .await;
+
+            // Matches closest encloser.
+            test_exclude_nsec3(
+                &query_name,
+                query_type,
+                &response,
+                &dnskey_response,
+                "b4um86eghhds6nea196smvmlo4ors995",
+            )
+            .await;
+
+            // Covers wildcard at closest encloser.
+            test_exclude_nsec3(
+                &query_name,
+                query_type,
+                &response,
+                &dnskey_response,
+                "35mthgpgcu1qg68fab165klnsnk3dpvl",
+            )
+            .await;
+        })
         .await
-        .unwrap();
-    print_response(&response);
-    assert_eq!(response.metadata.response_code, ResponseCode::NXDomain);
-
-    let dnskey_response = fetch_dnskey(&mut client).await;
-
-    // Covers "next closer" name.
-    test_exclude_nsec3(
-        &query_name,
-        query_type,
-        &response,
-        &dnskey_response,
-        "0p9mhaveqvm6t7vbl5lop2u3t2rp3tom",
-    )
-    .await;
-
-    // Matches closest encloser.
-    test_exclude_nsec3(
-        &query_name,
-        query_type,
-        &response,
-        &dnskey_response,
-        "b4um86eghhds6nea196smvmlo4ors995",
-    )
-    .await;
-
-    // Covers wildcard at closest encloser.
-    test_exclude_nsec3(
-        &query_name,
-        query_type,
-        &response,
-        &dnskey_response,
-        "35mthgpgcu1qg68fab165klnsnk3dpvl",
-    )
-    .await;
 }
 
 /// Based on RFC 5155 section B.2.
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn no_data_error() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let (key, public_key) = generate_key();
-    let catalog = example_zone_catalog(key);
-    let (mut client, _honest_server) = setup_dnssec_client_server(catalog, &public_key).await;
+            let (key, public_key) = generate_key();
+            let catalog = example_zone_catalog(key);
+            let (mut client, _honest_server) =
+                setup_dnssec_client_server(catalog, &public_key).await;
 
-    let query_name = Name::parse("ns1.example.", None).unwrap();
-    let query_type = RecordType::MX;
-    let response = client
-        .query(query_name.clone(), DNSClass::IN, query_type)
+            let query_name = Name::parse("ns1.example.", None).unwrap();
+            let query_type = RecordType::MX;
+            let response = client
+                .query(query_name.clone(), DNSClass::IN, query_type)
+                .await
+                .unwrap();
+            print_response(&response);
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+            assert!(response.answers.is_empty());
+
+            let dnskey_response = fetch_dnskey(&mut client).await;
+
+            // Matches query.
+            test_exclude_nsec3(
+                &query_name,
+                query_type,
+                &response,
+                &dnskey_response,
+                "2t7b4g4vsa5smi47k61mv5bv1a22bojr",
+            )
+            .await;
+        })
         .await
-        .unwrap();
-    print_response(&response);
-    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
-    assert!(response.answers.is_empty());
-
-    let dnskey_response = fetch_dnskey(&mut client).await;
-
-    // Matches query.
-    test_exclude_nsec3(
-        &query_name,
-        query_type,
-        &response,
-        &dnskey_response,
-        "2t7b4g4vsa5smi47k61mv5bv1a22bojr",
-    )
-    .await;
 }
 
 /// Based on RFC 5155 section B.2.1.
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn no_data_error_empty_non_terminal() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let (key, public_key) = generate_key();
-    let catalog = example_zone_catalog(key);
-    let (mut client, _honest_server) = setup_dnssec_client_server(catalog, &public_key).await;
+            let (key, public_key) = generate_key();
+            let catalog = example_zone_catalog(key);
+            let (mut client, _honest_server) =
+                setup_dnssec_client_server(catalog, &public_key).await;
 
-    let query_name = Name::parse("y.w.example.", None).unwrap();
-    let query_type = RecordType::A;
-    let response = client
-        .query(query_name.clone(), DNSClass::IN, query_type)
+            let query_name = Name::parse("y.w.example.", None).unwrap();
+            let query_type = RecordType::A;
+            let response = client
+                .query(query_name.clone(), DNSClass::IN, query_type)
+                .await
+                .unwrap();
+            print_response(&response);
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+            assert!(response.answers.is_empty());
+
+            let dnskey_response = fetch_dnskey(&mut client).await;
+
+            // Matches query.
+            test_exclude_nsec3(
+                &query_name,
+                query_type,
+                &response,
+                &dnskey_response,
+                "ji6neoaepv8b5o6k4ev33abha8ht9fgc",
+            )
+            .await;
+        })
         .await
-        .unwrap();
-    print_response(&response);
-    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
-    assert!(response.answers.is_empty());
-
-    let dnskey_response = fetch_dnskey(&mut client).await;
-
-    // Matches query.
-    test_exclude_nsec3(
-        &query_name,
-        query_type,
-        &response,
-        &dnskey_response,
-        "ji6neoaepv8b5o6k4ev33abha8ht9fgc",
-    )
-    .await;
 }
 
 /// Based on RFC 5155 section B.3.
 #[ignore = "zone handler returns an NXDOMAIN for mc.c.example. instead of a referral to nameservers for c.example."]
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn referral_opt_out_unsigned() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let (key, public_key) = generate_key();
-    let catalog = example_zone_catalog(key);
-    let (mut client, _honest_server) = setup_dnssec_client_server(catalog, &public_key).await;
+            let (key, public_key) = generate_key();
+            let catalog = example_zone_catalog(key);
+            let (mut client, _honest_server) =
+                setup_dnssec_client_server(catalog, &public_key).await;
 
-    let query_name = Name::parse("mc.c.example.", None).unwrap();
-    let query_type = RecordType::MX;
-    let response = client
-        .query(query_name.clone(), DNSClass::IN, query_type)
+            let query_name = Name::parse("mc.c.example.", None).unwrap();
+            let query_type = RecordType::MX;
+            let response = client
+                .query(query_name.clone(), DNSClass::IN, query_type)
+                .await
+                .unwrap();
+            print_response(&response);
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+            assert!(response.answers.is_empty());
+            assert!(
+                response
+                    .authorities
+                    .iter()
+                    .any(|record| record.record_type().is_ns())
+            );
+
+            let dnskey_response = fetch_dnskey(&mut client).await;
+
+            // Covers "next closer" name.
+            test_exclude_nsec3(
+                &query_name,
+                query_type,
+                &response,
+                &dnskey_response,
+                "35mthgpgcu1qg68fab165klnsnk3dpvl",
+            )
+            .await;
+
+            // Matches closest encloser.
+            test_exclude_nsec3(
+                &query_name,
+                query_type,
+                &response,
+                &dnskey_response,
+                "0p9mhaveqvm6t7vbl5lop2u3t2rp3tom",
+            )
+            .await;
+        })
         .await
-        .unwrap();
-    print_response(&response);
-    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
-    assert!(response.answers.is_empty());
-    assert!(
-        response
-            .authorities
-            .iter()
-            .any(|record| record.record_type().is_ns())
-    );
-
-    let dnskey_response = fetch_dnskey(&mut client).await;
-
-    // Covers "next closer" name.
-    test_exclude_nsec3(
-        &query_name,
-        query_type,
-        &response,
-        &dnskey_response,
-        "35mthgpgcu1qg68fab165klnsnk3dpvl",
-    )
-    .await;
-
-    // Matches closest encloser.
-    test_exclude_nsec3(
-        &query_name,
-        query_type,
-        &response,
-        &dnskey_response,
-        "0p9mhaveqvm6t7vbl5lop2u3t2rp3tom",
-    )
-    .await;
 }
 
 /// Based on RFC 5155 section B.4.
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn wildcard_expansion() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let (key, public_key) = generate_key();
-    let catalog = example_zone_catalog(key);
-    let (mut client, _honest_server) = setup_dnssec_client_server(catalog, &public_key).await;
+            let (key, public_key) = generate_key();
+            let catalog = example_zone_catalog(key);
+            let (mut client, _honest_server) =
+                setup_dnssec_client_server(catalog, &public_key).await;
 
-    let query_name = Name::parse("a.z.w.example.", None).unwrap();
-    let query_type = RecordType::MX;
-    let response = client
-        .query(query_name.clone(), DNSClass::IN, query_type)
+            let query_name = Name::parse("a.z.w.example.", None).unwrap();
+            let query_type = RecordType::MX;
+            let response = client
+                .query(query_name.clone(), DNSClass::IN, query_type)
+                .await
+                .unwrap();
+            print_response(&response);
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+            assert!(!response.answers.is_empty());
+
+            let dnskey_response = fetch_dnskey(&mut client).await;
+
+            // Covers "next closer" name.
+            test_exclude_nsec3(
+                &query_name,
+                query_type,
+                &response,
+                &dnskey_response,
+                "q04jkcevqvmu85r014c7dkba38o0ji5r",
+            )
+            .await;
+        })
         .await
-        .unwrap();
-    print_response(&response);
-    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
-    assert!(!response.answers.is_empty());
-
-    let dnskey_response = fetch_dnskey(&mut client).await;
-
-    // Covers "next closer" name.
-    test_exclude_nsec3(
-        &query_name,
-        query_type,
-        &response,
-        &dnskey_response,
-        "q04jkcevqvmu85r014c7dkba38o0ji5r",
-    )
-    .await;
 }
 
 /// Based on RFC 5155 section B.5.
 #[ignore = "validation fails for one NSEC3 record's signature"]
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn wildcard_no_data_error() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let (key, public_key) = generate_key();
-    let catalog = example_zone_catalog(key);
-    let (mut client, _honest_server) = setup_dnssec_client_server(catalog, &public_key).await;
+            let (key, public_key) = generate_key();
+            let catalog = example_zone_catalog(key);
+            let (mut client, _honest_server) =
+                setup_dnssec_client_server(catalog, &public_key).await;
 
-    let query_name = Name::parse("a.z.w.example.", None).unwrap();
-    let query_type = RecordType::AAAA;
-    let response = client
-        .query(query_name.clone(), DNSClass::IN, query_type)
+            let query_name = Name::parse("a.z.w.example.", None).unwrap();
+            let query_type = RecordType::AAAA;
+            let response = client
+                .query(query_name.clone(), DNSClass::IN, query_type)
+                .await
+                .unwrap();
+            print_response(&response);
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+            assert!(response.answers.is_empty());
+
+            let dnskey_response = fetch_dnskey(&mut client).await;
+
+            // Matches closest encloser.
+            test_exclude_nsec3(
+                &query_name,
+                query_type,
+                &response,
+                &dnskey_response,
+                "k8udemvp1j2f7eg6jebps17vp3n8i58h",
+            )
+            .await;
+
+            // Covers "next closer" name.
+            test_exclude_nsec3(
+                &query_name,
+                query_type,
+                &response,
+                &dnskey_response,
+                "q04jkcevqvmu85r014c7dkba38o0ji5r",
+            )
+            .await;
+
+            // Matches wildcard at closest encloser.
+            test_exclude_nsec3(
+                &query_name,
+                query_type,
+                &response,
+                &dnskey_response,
+                "r53bq7cc2uvmubfu5ocmm6pers9tk9en",
+            )
+            .await;
+        })
         .await
-        .unwrap();
-    print_response(&response);
-    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
-    assert!(response.answers.is_empty());
-
-    let dnskey_response = fetch_dnskey(&mut client).await;
-
-    // Matches closest encloser.
-    test_exclude_nsec3(
-        &query_name,
-        query_type,
-        &response,
-        &dnskey_response,
-        "k8udemvp1j2f7eg6jebps17vp3n8i58h",
-    )
-    .await;
-
-    // Covers "next closer" name.
-    test_exclude_nsec3(
-        &query_name,
-        query_type,
-        &response,
-        &dnskey_response,
-        "q04jkcevqvmu85r014c7dkba38o0ji5r",
-    )
-    .await;
-
-    // Matches wildcard at closest encloser.
-    test_exclude_nsec3(
-        &query_name,
-        query_type,
-        &response,
-        &dnskey_response,
-        "r53bq7cc2uvmubfu5ocmm6pers9tk9en",
-    )
-    .await;
 }
 
 /// Based on RFC 5155 section B.6.
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn ds_child_zone_no_data_error() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let (key, public_key) = generate_key();
-    let catalog = example_zone_catalog(key);
-    let (mut client, _honest_server) = setup_dnssec_client_server(catalog, &public_key).await;
+            let (key, public_key) = generate_key();
+            let catalog = example_zone_catalog(key);
+            let (mut client, _honest_server) =
+                setup_dnssec_client_server(catalog, &public_key).await;
 
-    let query_name = Name::parse("example.", None).unwrap();
-    let query_type = RecordType::DS;
-    let response = client
-        .query(query_name.clone(), DNSClass::IN, query_type)
+            let query_name = Name::parse("example.", None).unwrap();
+            let query_type = RecordType::DS;
+            let response = client
+                .query(query_name.clone(), DNSClass::IN, query_type)
+                .await
+                .unwrap();
+            print_response(&response);
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+            assert!(response.answers.is_empty());
+
+            let dnskey_response = fetch_dnskey(&mut client).await;
+
+            // Matches query.
+            test_exclude_nsec3(
+                &query_name,
+                query_type,
+                &response,
+                &dnskey_response,
+                "0p9mhaveqvm6t7vbl5lop2u3t2rp3tom",
+            )
+            .await;
+        })
         .await
-        .unwrap();
-    print_response(&response);
-    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
-    assert!(response.answers.is_empty());
-
-    let dnskey_response = fetch_dnskey(&mut client).await;
-
-    // Matches query.
-    test_exclude_nsec3(
-        &query_name,
-        query_type,
-        &response,
-        &dnskey_response,
-        "0p9mhaveqvm6t7vbl5lop2u3t2rp3tom",
-    )
-    .await;
 }
 
 /// Regression test.  Given a response with missing NSEC3 records, Hickory would re-query the
 /// missing records until the DNSSEC depth counter stopped the lookup chain.
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn validation_loop_test() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let logs = LogWriter(Arc::new(Mutex::new(Vec::new())));
-    let logs_clone = logs.clone();
+            let logs = LogWriter(Arc::new(Mutex::new(Vec::new())));
+            let logs_clone = logs.clone();
 
-    let writer = move || logs_clone.clone();
+            let writer = move || logs_clone.clone();
 
-    let layer = tracing_subscriber::fmt::layer()
-        .with_writer(writer)
-        .with_ansi(false);
+            let layer = tracing_subscriber::fmt::layer()
+                .with_writer(writer)
+                .with_ansi(false);
 
-    let subscriber = tracing_subscriber::registry().with(layer);
-    let dispatch = Dispatch::new(subscriber);
+            let subscriber = tracing_subscriber::registry().with(layer);
+            let dispatch = Dispatch::new(subscriber);
 
-    let _guard = tracing::dispatcher::set_default(&dispatch);
+            let _guard = tracing::dispatcher::set_default(&dispatch);
 
-    let (key, public_key) = generate_key();
-    let catalog = example_zone_catalog(key);
-    let (mut client, _honest_server) = setup_dnssec_client_server(catalog, &public_key).await;
+            let (key, public_key) = generate_key();
+            let catalog = example_zone_catalog(key);
+            let (mut client, _honest_server) =
+                setup_dnssec_client_server(catalog, &public_key).await;
 
-    let query_name = Name::parse("a.c.x.w.example.", None).unwrap();
-    let query_type = RecordType::A;
-    let response = client
-        .query(query_name.clone(), DNSClass::IN, query_type)
-        .await
-        .unwrap();
-    print_response(&response);
-    assert_eq!(response.metadata.response_code, ResponseCode::NXDomain);
+            let query_name = Name::parse("a.c.x.w.example.", None).unwrap();
+            let query_type = RecordType::A;
+            let response = client
+                .query(query_name.clone(), DNSClass::IN, query_type)
+                .await
+                .unwrap();
+            print_response(&response);
+            assert_eq!(response.metadata.response_code, ResponseCode::NXDomain);
 
-    let dnskey_response = fetch_dnskey(&mut client).await;
+            let dnskey_response = fetch_dnskey(&mut client).await;
 
-    // Exclude "next closer" name.
-    test_exclude_nsec3(
-        &query_name,
-        query_type,
-        &response,
-        &dnskey_response,
-        "0p9mhaveqvm6t7vbl5lop2u3t2rp3tom",
-    )
-    .await;
+            // Exclude "next closer" name.
+            test_exclude_nsec3(
+                &query_name,
+                query_type,
+                &response,
+                &dnskey_response,
+                "0p9mhaveqvm6t7vbl5lop2u3t2rp3tom",
+            )
+            .await;
 
-    assert!(logs.contains(
+            assert!(logs.contains(
         "stopping verification cycle in verify_default_rrset query_name=example. query_type=DNSKEY"
     ));
+        })
+        .await
 }
 
 /// Modifies a response to remove a specific NSEC3 record, and confirms that the validating client

@@ -37,218 +37,246 @@ use hickory_server::Server;
 use hickory_server::zone_handler::{Catalog, ZoneHandler};
 use test_support::subscribe;
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[allow(clippy::uninlined_format_args)]
 async fn test_server_www_udp() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
-    let udp_socket = UdpSocket::bind(&addr).await.unwrap();
+            let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+            let udp_socket = UdpSocket::bind(&addr).await.unwrap();
 
-    let ipaddr = udp_socket.local_addr().unwrap();
-    println!("udp_socket on port: {}", ipaddr);
-    let server_continue = Arc::new(AtomicBool::new(true));
-    let server_continue2 = server_continue.clone();
+            let ipaddr = udp_socket.local_addr().unwrap();
+            println!("udp_socket on port: {}", ipaddr);
+            let server_continue = Arc::new(AtomicBool::new(true));
+            let server_continue2 = server_continue.clone();
 
-    let server = tokio::spawn(server_thread_udp(udp_socket, server_continue2));
-    let client = tokio::spawn(client_thread_www(lazy_udp_client(ipaddr)));
+            let server = tokio::task::spawn_local(server_thread_udp(udp_socket, server_continue2));
+            let client = tokio::task::spawn_local(client_thread_www(lazy_udp_client(ipaddr)));
 
-    let client_result = client.await;
-    assert!(client_result.is_ok(), "client failed: {:?}", client_result);
-    server_continue.store(false, Ordering::Relaxed);
-    server.await.unwrap();
+            let client_result = client.await;
+            assert!(client_result.is_ok(), "client failed: {:?}", client_result);
+            server_continue.store(false, Ordering::Relaxed);
+            server.await.unwrap();
+        })
+        .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[allow(clippy::uninlined_format_args)]
 async fn test_server_www_tcp() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
-    let tcp_listener = TcpListener::bind(&addr).await.unwrap();
+            let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+            let tcp_listener = TcpListener::bind(&addr).await.unwrap();
 
-    let ipaddr = tcp_listener.local_addr().unwrap();
-    println!("tcp_listener on port: {}", ipaddr);
-    let server_continue = Arc::new(AtomicBool::new(true));
-    let server_continue2 = server_continue.clone();
+            let ipaddr = tcp_listener.local_addr().unwrap();
+            println!("tcp_listener on port: {}", ipaddr);
+            let server_continue = Arc::new(AtomicBool::new(true));
+            let server_continue2 = server_continue.clone();
 
-    let server = tokio::spawn(server_thread_tcp(tcp_listener, server_continue2));
-    let client = tokio::spawn(client_thread_www(lazy_tcp_client(ipaddr)));
+            let server =
+                tokio::task::spawn_local(server_thread_tcp(tcp_listener, server_continue2));
+            let client = tokio::task::spawn_local(client_thread_www(lazy_tcp_client(ipaddr)));
 
-    let client_result = client.await;
-    assert!(client_result.is_ok(), "client failed: {:?}", client_result);
-    server_continue.store(false, Ordering::Relaxed);
-    server.await.unwrap();
+            let client_result = client.await;
+            assert!(client_result.is_ok(), "client failed: {:?}", client_result);
+            server_continue.store(false, Ordering::Relaxed);
+            server.await.unwrap();
+        })
+        .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_server_unknown_type() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
-    let udp_socket = UdpSocket::bind(&addr).await.unwrap();
+            let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+            let udp_socket = UdpSocket::bind(&addr).await.unwrap();
 
-    let ipaddr = udp_socket.local_addr().unwrap();
-    println!("udp_socket on port: {ipaddr}");
-    let server_continue = Arc::new(AtomicBool::new(true));
-    let server_continue2 = server_continue.clone();
+            let ipaddr = udp_socket.local_addr().unwrap();
+            println!("udp_socket on port: {ipaddr}");
+            let server_continue = Arc::new(AtomicBool::new(true));
+            let server_continue2 = server_continue.clone();
 
-    let server = tokio::spawn(server_thread_udp(udp_socket, server_continue2));
-    let mut client = lazy_udp_client(ipaddr).await;
+            let server = tokio::task::spawn_local(server_thread_udp(udp_socket, server_continue2));
+            let mut client = lazy_udp_client(ipaddr).await;
 
-    let client_result = client
-        .query(
-            Name::from_str("www.example.com.").unwrap(),
-            DNSClass::IN,
-            RecordType::Unknown(65535),
-        )
+            let client_result = client
+                .query(
+                    Name::from_str("www.example.com.").unwrap(),
+                    DNSClass::IN,
+                    RecordType::Unknown(65535),
+                )
+                .await
+                .expect("query failed for unknown");
+
+            assert_eq!(client_result.metadata.response_code, ResponseCode::NoError);
+            assert_eq!(
+                client_result.queries.first().unwrap().query_type,
+                RecordType::Unknown(65535)
+            );
+            assert!(client_result.answers.is_empty());
+            assert!(!client_result.authorities.is_empty());
+            // SOA should be the first record in the response
+            assert_eq!(
+                client_result
+                    .authorities
+                    .first()
+                    .expect("no SOA present")
+                    .record_type(),
+                RecordType::SOA
+            );
+
+            server_continue.store(false, Ordering::Relaxed);
+            server.await.unwrap();
+        })
         .await
-        .expect("query failed for unknown");
-
-    assert_eq!(client_result.metadata.response_code, ResponseCode::NoError);
-    assert_eq!(
-        client_result.queries.first().unwrap().query_type,
-        RecordType::Unknown(65535)
-    );
-    assert!(client_result.answers.is_empty());
-    assert!(!client_result.authorities.is_empty());
-    // SOA should be the first record in the response
-    assert_eq!(
-        client_result
-            .authorities
-            .first()
-            .expect("no SOA present")
-            .record_type(),
-        RecordType::SOA
-    );
-
-    server_continue.store(false, Ordering::Relaxed);
-    server.await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_server_form_error_on_multiple_queries() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
-    let udp_socket = UdpSocket::bind(&addr).await.unwrap();
+            let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+            let udp_socket = UdpSocket::bind(&addr).await.unwrap();
 
-    let ipaddr = udp_socket.local_addr().unwrap();
-    println!("udp_socket on port: {ipaddr}");
-    let server_continue = Arc::new(AtomicBool::new(true));
-    let server_continue2 = server_continue.clone();
+            let ipaddr = udp_socket.local_addr().unwrap();
+            println!("udp_socket on port: {ipaddr}");
+            let server_continue = Arc::new(AtomicBool::new(true));
+            let server_continue2 = server_continue.clone();
 
-    let server = tokio::spawn(server_thread_udp(udp_socket, server_continue2));
-    let client = lazy_udp_client(ipaddr).await;
+            let server = tokio::task::spawn_local(server_thread_udp(udp_socket, server_continue2));
+            let client = lazy_udp_client(ipaddr).await;
 
-    // build the message
-    let query_a = Query::new(Name::from_str("www.example.com.").unwrap(), RecordType::A);
-    let query_aaaa = Query::new(
-        Name::from_str("www.example.com.").unwrap(),
-        RecordType::AAAA,
-    );
-    let mut message = Message::query();
-    message.metadata.recursion_desired = true;
-    message.add_query(query_a).add_query(query_aaaa);
+            // build the message
+            let query_a = Query::new(Name::from_str("www.example.com.").unwrap(), RecordType::A);
+            let query_aaaa = Query::new(
+                Name::from_str("www.example.com.").unwrap(),
+                RecordType::AAAA,
+            );
+            let mut message = Message::query();
+            message.metadata.recursion_desired = true;
+            message.add_query(query_a).add_query(query_aaaa);
 
-    let mut client_result = client
-        .send(DnsRequest::from(message))
-        .try_collect::<Vec<_>>()
+            let mut client_result = client
+                .send(DnsRequest::from(message))
+                .try_collect::<Vec<_>>()
+                .await
+                .expect("query failed");
+
+            assert_eq!(client_result.len(), 1);
+            let client_result = client_result.pop().expect("there should be one response");
+
+            assert_eq!(client_result.metadata.response_code, ResponseCode::FormErr);
+
+            server_continue.store(false, Ordering::Relaxed);
+            server.await.unwrap();
+        })
         .await
-        .expect("query failed");
-
-    assert_eq!(client_result.len(), 1);
-    let client_result = client_result.pop().expect("there should be one response");
-
-    assert_eq!(client_result.metadata.response_code, ResponseCode::FormErr);
-
-    server_continue.store(false, Ordering::Relaxed);
-    server.await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_server_no_response_on_response() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
-    let udp_socket = UdpSocket::bind(&addr).await.unwrap();
+            let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+            let udp_socket = UdpSocket::bind(&addr).await.unwrap();
 
-    let ipaddr = udp_socket.local_addr().unwrap();
-    println!("udp_socket on port: {ipaddr}");
-    let server_continue = Arc::new(AtomicBool::new(true));
-    let server_continue2 = server_continue.clone();
+            let ipaddr = udp_socket.local_addr().unwrap();
+            println!("udp_socket on port: {ipaddr}");
+            let server_continue = Arc::new(AtomicBool::new(true));
+            let server_continue2 = server_continue.clone();
 
-    let server = tokio::spawn(server_thread_udp(udp_socket, server_continue2));
-    let client = lazy_udp_client(ipaddr).await;
+            let server = tokio::task::spawn_local(server_thread_udp(udp_socket, server_continue2));
+            let client = lazy_udp_client(ipaddr).await;
 
-    // build the message
-    let query_a = Query::new(Name::from_str("www.example.com.").unwrap(), RecordType::A);
-    let mut message = Message::response(10, OpCode::Query);
-    message.add_query(query_a);
+            // build the message
+            let query_a = Query::new(Name::from_str("www.example.com.").unwrap(), RecordType::A);
+            let mut message = Message::response(10, OpCode::Query);
+            message.add_query(query_a);
 
-    let client_result = client
-        .send(DnsRequest::from(message))
-        .try_collect::<Vec<_>>()
+            let client_result = client
+                .send(DnsRequest::from(message))
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(client_result.len(), 0);
+
+            server_continue.store(false, Ordering::Relaxed);
+            server.await.unwrap();
+        })
         .await
-        .unwrap();
-    assert_eq!(client_result.len(), 0);
-
-    server_continue.store(false, Ordering::Relaxed);
-    server.await.unwrap();
 }
 
 // TODO: move all this to future based clients
 #[cfg(feature = "__tls")]
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn test_server_www_tls() {
-    use std::env;
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            use std::env;
 
-    subscribe();
+            subscribe();
 
-    let server_path = env::var("TDNS_WORKSPACE_ROOT").unwrap_or_else(|_| "../..".to_owned());
-    println!("using server src path: {server_path}");
+            let server_path =
+                env::var("TDNS_WORKSPACE_ROOT").unwrap_or_else(|_| "../..".to_owned());
+            println!("using server src path: {server_path}");
 
-    let ca = read_certs(format!("{server_path}/tests/test-data/ca.pem")).unwrap();
-    let cert_chain = read_certs(format!("{server_path}/tests/test-data/cert.pem")).unwrap();
+            let ca = read_certs(format!("{server_path}/tests/test-data/ca.pem")).unwrap();
+            let cert_chain = read_certs(format!("{server_path}/tests/test-data/cert.pem")).unwrap();
 
-    let key =
-        PrivateKeyDer::from_pem_file(format!("{server_path}/tests/test-data/cert.key")).unwrap();
+            let key =
+                PrivateKeyDer::from_pem_file(format!("{server_path}/tests/test-data/cert.key"))
+                    .unwrap();
 
-    let certified_key = CertifiedKey::from_der(cert_chain, key, &default_provider()).unwrap();
-    let server_cert_resolver = SingleCertAndKey::from(certified_key);
+            let certified_key =
+                CertifiedKey::from_der(cert_chain, key, &default_provider()).unwrap();
+            let server_cert_resolver = SingleCertAndKey::from(certified_key);
 
-    // Server address
-    let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
-    let tcp_listener = TcpListener::bind(&addr).await.unwrap();
+            // Server address
+            let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+            let tcp_listener = TcpListener::bind(&addr).await.unwrap();
 
-    let ipaddr = tcp_listener.local_addr().unwrap();
-    println!("tcp_listener on port: {ipaddr}");
-    let server_continue = Arc::new(AtomicBool::new(true));
-    let server_continue2 = server_continue.clone();
+            let ipaddr = tcp_listener.local_addr().unwrap();
+            println!("tcp_listener on port: {ipaddr}");
+            let server_continue = Arc::new(AtomicBool::new(true));
+            let server_continue2 = server_continue.clone();
 
-    let server = tokio::spawn(server_thread_tls(
-        tcp_listener,
-        server_continue2,
-        Arc::new(server_cert_resolver),
-    ));
+            let server = tokio::task::spawn_local(server_thread_tls(
+                tcp_listener,
+                server_continue2,
+                Arc::new(server_cert_resolver),
+            ));
 
-    let client = tokio::spawn(client_thread_www(lazy_tls_client(
-        ipaddr,
-        "ns.example.com",
-        ca,
-    )));
+            let client = tokio::task::spawn_local(client_thread_www(lazy_tls_client(
+                ipaddr,
+                "ns.example.com",
+                ca,
+            )));
 
-    let client_result = client.await;
+            let client_result = client.await;
 
-    assert!(client_result.is_ok(), "client failed: {client_result:?}");
-    server_continue.store(false, Ordering::Relaxed);
-    server.await.unwrap();
+            assert!(client_result.is_ok(), "client failed: {client_result:?}");
+            server_continue.store(false, Ordering::Relaxed);
+            server.await.unwrap();
+        })
+        .await
 }
 
 async fn lazy_udp_client(addr: SocketAddr) -> Client<TokioRuntimeProvider> {
     let conn = UdpClientStream::builder(addr, TokioRuntimeProvider::default()).build();
     let (client, driver) = Client::from_sender(conn);
-    tokio::spawn(driver);
+    tokio::task::spawn_local(driver);
     client
 }
 
@@ -257,7 +285,7 @@ async fn lazy_tcp_client(addr: SocketAddr) -> Client<TokioRuntimeProvider> {
     let stream = future.await.expect("failed to connect");
     let multiplexer = DnsMultiplexer::new(stream, sender);
     let (client, driver) = Client::from_sender(multiplexer);
-    tokio::spawn(driver);
+    tokio::task::spawn_local(driver);
     client
 }
 
@@ -297,7 +325,7 @@ async fn lazy_tls_client(
     let stream = tls_client_stream.await.expect("failed to connect");
     let multiplexer = DnsMultiplexer::new(stream, handle);
     let (client, driver) = Client::from_sender(multiplexer);
-    tokio::spawn(driver);
+    tokio::task::spawn_local(driver);
     client
 }
 
@@ -393,47 +421,54 @@ async fn server_thread_tls(
 ///
 /// RFC 6891 section 6.1.1 says that "If a query message with more than one OPT RR is received, a
 /// FORMERR (RCODE=1) MUST be returned."
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn edns_multiple_opt_rr() {
-    subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
 
-    let udp_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let local_addr = udp_socket.local_addr().unwrap();
-    let server_continue = Arc::new(AtomicBool::new(true));
-    let server = tokio::spawn(server_thread_udp(udp_socket, Arc::clone(&server_continue)));
+            let udp_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let local_addr = udp_socket.local_addr().unwrap();
+            let server_continue = Arc::new(AtomicBool::new(true));
+            let server = tokio::task::spawn_local(server_thread_udp(
+                udp_socket,
+                Arc::clone(&server_continue),
+            ));
 
-    let mut message = Message::query();
-    message.add_query(Query::new(Name::root(), RecordType::NS));
-    message.add_additional(Record::from_rdata(
-        Name::root(),
-        0,
-        RData::OPT(OPT::new(vec![])),
-    ));
-    message.add_additional(Record::from_rdata(
-        Name::root(),
-        0,
-        RData::OPT(OPT::new(vec![])),
-    ));
-    let message_bytes = message.to_vec().unwrap();
+            let mut message = Message::query();
+            message.add_query(Query::new(Name::root(), RecordType::NS));
+            message.add_additional(Record::from_rdata(
+                Name::root(),
+                0,
+                RData::OPT(OPT::new(vec![])),
+            ));
+            message.add_additional(Record::from_rdata(
+                Name::root(),
+                0,
+                RData::OPT(OPT::new(vec![])),
+            ));
+            let message_bytes = message.to_vec().unwrap();
 
-    // We cannot use UdpClientStream, because it tries to parse the request message. This would fail
-    // because of the duplicate OPT records.
-    let client_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    client_socket
-        .send_to(&message_bytes, local_addr)
+            // We cannot use UdpClientStream, because it tries to parse the request message. This would fail
+            // because of the duplicate OPT records.
+            let client_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            client_socket
+                .send_to(&message_bytes, local_addr)
+                .await
+                .unwrap();
+            let mut response_buf = Vec::new();
+            client_socket
+                .recv_buf_from(&mut response_buf)
+                .await
+                .unwrap();
+            let response = Message::from_vec(&response_buf).unwrap();
+
+            dbg!(&response);
+            assert_eq!(message.metadata.id, response.metadata.id);
+            assert_eq!(response.metadata.response_code, ResponseCode::FormErr);
+
+            server_continue.store(false, Ordering::Relaxed);
+            server.await.unwrap();
+        })
         .await
-        .unwrap();
-    let mut response_buf = Vec::new();
-    client_socket
-        .recv_buf_from(&mut response_buf)
-        .await
-        .unwrap();
-    let response = Message::from_vec(&response_buf).unwrap();
-
-    dbg!(&response);
-    assert_eq!(message.metadata.id, response.metadata.id);
-    assert_eq!(response.metadata.response_code, ResponseCode::FormErr);
-
-    server_continue.store(false, Ordering::Relaxed);
-    server.await.unwrap();
 }

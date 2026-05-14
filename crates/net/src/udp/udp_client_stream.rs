@@ -498,113 +498,148 @@ mod tests {
         },
     };
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_udp_client_stream_ipv4() {
-        subscribe();
-        udp_client_stream_test(IpAddr::V4(Ipv4Addr::LOCALHOST), TokioRuntimeProvider::new()).await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                udp_client_stream_test(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    TokioRuntimeProvider::new(),
+                )
+                .await;
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_udp_client_stream_ipv4_bad_id() {
-        subscribe();
-        udp_client_stream_bad_id_test(IpAddr::V4(Ipv4Addr::LOCALHOST), TokioRuntimeProvider::new())
-            .await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                udp_client_stream_bad_id_test(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    TokioRuntimeProvider::new(),
+                )
+                .await;
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_udp_client_stream_ipv4_resp_limit() {
-        subscribe();
-        udp_client_stream_response_limit_test(
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            TokioRuntimeProvider::new(),
-        )
-        .await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                udp_client_stream_response_limit_test(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    TokioRuntimeProvider::new(),
+                )
+                .await;
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_udp_client_stream_ipv6() {
-        subscribe();
-        udp_client_stream_test(
-            IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)),
-            TokioRuntimeProvider::new(),
-        )
-        .await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                udp_client_stream_test(
+                    IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)),
+                    TokioRuntimeProvider::new(),
+                )
+                .await;
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_udp_client_stream_ipv6_bad_id() {
-        subscribe();
-        udp_client_stream_bad_id_test(
-            IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)),
-            TokioRuntimeProvider::new(),
-        )
-        .await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                udp_client_stream_bad_id_test(
+                    IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)),
+                    TokioRuntimeProvider::new(),
+                )
+                .await;
+            })
+            .await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_udp_client_stream_ipv6_resp_limit() {
-        subscribe();
-        udp_client_stream_response_limit_test(
-            IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)),
-            TokioRuntimeProvider::new(),
-        )
-        .await;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
+                udp_client_stream_response_limit_test(
+                    IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)),
+                    TokioRuntimeProvider::new(),
+                )
+                .await;
+            })
+            .await
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn retry_handler_test() -> Result<(), NetError> {
-        let mut message = Message::query().into_response();
-        message.metadata.response_code = ResponseCode::NoError;
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let mut message = Message::query().into_response();
+                message.metadata.response_code = ResponseCode::NoError;
 
-        let ret = retry::<TokioRuntimeProvider>(
-            FixedResponse {
-                response: DnsResponse::from_message(message.clone())?,
-            },
-            Duration::from_millis(200),
-            5,
-        )
-        .await?;
-        assert_eq!(ret.response_code, ResponseCode::NoError);
+                let ret = retry::<TokioRuntimeProvider>(
+                    FixedResponse {
+                        response: DnsResponse::from_message(message.clone())?,
+                    },
+                    Duration::from_millis(200),
+                    5,
+                )
+                .await?;
+                assert_eq!(ret.response_code, ResponseCode::NoError);
 
-        // test: retry timer doesn't fire extra tasks before the retry interval
-        let (req, tries) = DelayedResponse::new(
-            DnsResponse::from_message(message.clone()).unwrap(),
-            Duration::from_millis(100),
-            Arc::new(AtomicU8::new(0)),
-        );
-        retry::<TokioRuntimeProvider>(req, Duration::from_millis(200), 5).await?;
-        assert_eq!(tries.load(Ordering::Relaxed), 1);
+                // test: retry timer doesn't fire extra tasks before the retry interval
+                let (req, tries) = DelayedResponse::new(
+                    DnsResponse::from_message(message.clone()).unwrap(),
+                    Duration::from_millis(100),
+                    Arc::new(AtomicU8::new(0)),
+                );
+                retry::<TokioRuntimeProvider>(req, Duration::from_millis(200), 5).await?;
+                assert_eq!(tries.load(Ordering::Relaxed), 1);
 
-        // test: retry timer does fire extra tasks after the retry interval
-        let (req, tries) = DelayedResponse::new(
-            DnsResponse::from_message(message.clone()).unwrap(),
-            Duration::from_millis(1500),
-            Arc::new(AtomicU8::new(0)),
-        );
-        retry::<TokioRuntimeProvider>(req, Duration::from_millis(200), 5).await?;
-        assert_eq!(tries.load(Ordering::Relaxed), 5);
+                // test: retry timer does fire extra tasks after the retry interval
+                let (req, tries) = DelayedResponse::new(
+                    DnsResponse::from_message(message.clone()).unwrap(),
+                    Duration::from_millis(1500),
+                    Arc::new(AtomicU8::new(0)),
+                );
+                retry::<TokioRuntimeProvider>(req, Duration::from_millis(200), 5).await?;
+                assert_eq!(tries.load(Ordering::Relaxed), 5);
 
-        // test: retry timer tasks when nested under a Time::timer
-        let (req, tries) = DelayedResponse::new(
-            DnsResponse::from_message(message.clone()).unwrap(),
-            Duration::from_millis(1000),
-            Arc::new(AtomicU8::new(0)),
-        );
-        let timer_ret = TokioTime::timeout(
-            Duration::from_millis(500),
-            retry::<TokioRuntimeProvider>(req, Duration::from_millis(200), 5),
-        )
-        .await;
+                // test: retry timer tasks when nested under a Time::timer
+                let (req, tries) = DelayedResponse::new(
+                    DnsResponse::from_message(message.clone()).unwrap(),
+                    Duration::from_millis(1000),
+                    Arc::new(AtomicU8::new(0)),
+                );
+                let timer_ret = TokioTime::timeout(
+                    Duration::from_millis(500),
+                    retry::<TokioRuntimeProvider>(req, Duration::from_millis(200), 5),
+                )
+                .await;
 
-        if let Err(e) = timer_ret {
-            assert_eq!(e.kind(), io::ErrorKind::TimedOut);
-        } else {
-            panic!("timer did not timeout");
-        }
+                if let Err(e) = timer_ret {
+                    assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+                } else {
+                    panic!("timer did not timeout");
+                }
 
-        assert_eq!(tries.load(Ordering::Relaxed), 3);
+                assert_eq!(tries.load(Ordering::Relaxed), 3);
 
-        Ok(())
+                Ok(())
+            })
+            .await
     }
 
     struct FixedResponse {

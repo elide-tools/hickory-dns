@@ -300,7 +300,7 @@ impl<P: RuntimeProvider + Send + Sync> InMemoryZoneHandler<P> {
     }
 }
 
-#[async_trait::async_trait]
+#[async_trait::async_trait(?Send)]
 impl<P: RuntimeProvider + Send + Sync> ZoneHandler for InMemoryZoneHandler<P> {
     /// What type is this zone
     fn zone_type(&self) -> ZoneType {
@@ -650,7 +650,7 @@ impl<P: RuntimeProvider + Send + Sync> ZoneHandler for InMemoryZoneHandler<P> {
 }
 
 #[cfg(feature = "__dnssec")]
-#[async_trait::async_trait]
+#[async_trait::async_trait(?Send)]
 impl<P: RuntimeProvider + Send + Sync> DnssecZoneHandler for InMemoryZoneHandler<P> {
     /// By adding a secure key, this will implicitly enable dnssec for the zone.
     ///

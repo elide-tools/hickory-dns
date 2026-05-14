@@ -299,7 +299,7 @@ impl<P: ConnectionProvider> RecursorDnsHandle<P> {
     }
 
     /// Handle CNAME expansion for the current query
-    #[async_recursion]
+    #[async_recursion(?Send)]
     async fn resolve_cnames(
         &self,
         mut response: Message,
@@ -484,7 +484,7 @@ impl<P: ConnectionProvider> RecursorDnsHandle<P> {
     }
 
     /// Identify the correct NameServerPool to use to answer queries for a given name.
-    #[async_recursion]
+    #[async_recursion(?Send)]
     pub(crate) async fn ns_pool_for_name(
         &self,
         query_name: Name,
@@ -819,7 +819,7 @@ impl<P: ConnectionProvider> RecursorDnsHandle<P> {
 mod for_dnssec {
     use futures_util::{
         future,
-        stream::{self, BoxStream},
+        stream::{self, LocalBoxStream, StreamExt},
     };
 
     use super::*;
@@ -829,7 +829,7 @@ mod for_dnssec {
     };
 
     impl<P: ConnectionProvider> DnsHandle for RecursorDnsHandle<P> {
-        type Response = BoxStream<'static, Result<DnsResponse, NetError>>;
+        type Response = LocalBoxStream<'static, Result<DnsResponse, NetError>>;
         type Runtime = P::RuntimeProvider;
 
         fn send(&self, request: DnsRequest) -> Self::Response {
@@ -869,7 +869,7 @@ mod for_dnssec {
 
                 DnsResponse::from_message(msg.into_response()).map_err(NetError::from)
             })
-            .boxed()
+            .boxed_local()
         }
     }
 }

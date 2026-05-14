@@ -41,7 +41,7 @@ impl MockHandler {
     }
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl RequestHandler for MockHandler {
     async fn handle_request<R: ResponseHandler, T: Time>(
         &self,

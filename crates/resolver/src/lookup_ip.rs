@@ -20,7 +20,7 @@ use std::time::Instant;
 
 use futures_util::{
     FutureExt,
-    future::{self, BoxFuture},
+    future::{self, LocalBoxFuture},
 };
 use tracing::debug;
 
@@ -122,7 +122,7 @@ pub struct LookupIpFuture<C: DnsHandle + 'static> {
     names: Vec<Name>,
     strategy: LookupIpStrategy,
     options: DnsRequestOptions,
-    query: BoxFuture<'static, Result<Lookup, NetError>>,
+    query: LocalBoxFuture<'static, Result<Lookup, NetError>>,
     hosts: Arc<Hosts>,
     finally_ip_addr: Option<RData>,
 }
@@ -149,7 +149,7 @@ impl<C: DnsHandle + 'static> LookupIpFuture<C> {
             client_cache,
             // If there are no names remaining, this will be returned immediately,
             // otherwise, it will be retried.
-            query: future::err("can not lookup IPs for no names".into()).boxed(),
+            query: future::err("can not lookup IPs for no names".into()).boxed_local(),
             options,
             hosts,
             finally_ip_addr,
@@ -193,7 +193,7 @@ impl<C: DnsHandle + 'static> Future for LookupIpFuture<C> {
                     hosts: self.hosts.clone(),
                 }
                 .strategic_lookup(name, self.strategy)
-                .boxed();
+                .boxed_local();
                 // Continue looping with the new query. It will be polled
                 // on the next iteration of the loop.
                 continue;
@@ -356,7 +356,7 @@ pub(crate) mod tests {
     }
 
     impl DnsHandle for MockDnsHandle {
-        type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, NetError>> + Send + Unpin>>;
+        type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, NetError>> + Unpin>>;
         type Runtime = TokioRuntimeProvider;
 
         fn send(&self, _: DnsRequest) -> Self::Response {
