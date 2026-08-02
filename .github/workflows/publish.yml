@@ -22,7 +22,7 @@ jobs:
 
     - uses: extractions/setup-just@v4
 
-    - uses: taiki-e/install-action@v2
+    - uses: taiki-e/install-action@v2.85.5
       with:
         tool: cargo-workspaces@${{ env.CARGO_WS_VERSION }}
 
