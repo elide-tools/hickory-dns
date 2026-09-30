@@ -49,7 +49,7 @@ recursor = ["dep:async-recursion", "dep:lru-cache"]
 serde = ["dep:serde", "hickory-proto/serde"]
 system-config = ["dep:ipconfig", "dep:resolv-conf", "dep:jni", "dep:ndk-context", "dep:system-configuration"]
 
-toml = ["dep:toml"]
+toml = ["dep:toml", "serde"]
 
 tokio = ["dep:tokio", "tokio/rt", "hickory-net/tokio"]
 
@@ -65,7 +65,6 @@ metrics = { workspace = true, optional = true }
 ipnet = { workspace = true, features = ["serde"] }
 lru-cache = { workspace = true, optional = true }
 moka = { workspace = true, features = ["sync"] }
-once_cell.workspace = true
 parking_lot.workspace = true
 quinn = { workspace = true, optional = true, features = [
     "log",
@@ -95,6 +94,7 @@ ndk-context = { workspace = true, optional = true }
 system-configuration = { workspace = true, optional = true }
 
 [dev-dependencies]
+async-trait.workspace = true
 criterion = { workspace = true }
 futures-executor = { workspace = true, default-features = false, features = ["std"] }
 hickory-proto = { workspace = true }

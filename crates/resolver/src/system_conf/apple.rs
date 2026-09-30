@@ -1,6 +1,6 @@
 use std::{borrow::Cow, net::IpAddr, str::FromStr};
 
-use hickory_proto::{ProtoError, rr::Name};
+use hickory_proto::ProtoError;
 use system_configuration::{
     core_foundation::{
         array::CFArray,
@@ -12,6 +12,7 @@ use system_configuration::{
 };
 use tracing::warn;
 
+use super::sanitize::parse_search_domains;
 use crate::config::{NameServerConfig, ResolverConfig, ResolverOpts};
 
 pub fn read_system_conf() -> Result<(ResolverConfig, ResolverOpts), ProtoError> {
@@ -35,7 +36,14 @@ pub fn read_system_conf() -> Result<(ResolverConfig, ResolverOpts), ProtoError> 
     let mut nameservers = Vec::with_capacity(nameservers_cf.len() as usize);
     for n in &*nameservers_cf {
         let s = Cow::from(&*n);
-        let addr = match IpAddr::from_str(&s) {
+        // macOS reports link-local nameservers with a zone id (e.g. `fe80::1%en0`),
+        // which `IpAddr::from_str` cannot parse. Strip the zone and keep the base
+        // address, matching the `resolv.conf` path (see `resolv_conf::ScopedIp`).
+        let stripped = match s.split_once('%') {
+            Some((addr, _zone)) => addr,
+            None => &*s,
+        };
+        let addr = match IpAddr::from_str(stripped) {
             Ok(addr) => addr,
             Err(e) => {
                 warn!(
@@ -60,7 +68,9 @@ pub fn read_system_conf() -> Result<(ResolverConfig, ResolverOpts), ProtoError> 
 
         let mut search_domains = Vec::with_capacity(search_domains_cf.len() as usize);
         for s in &*search_domains_cf {
-            search_domains.push(Name::from_str(&Cow::from(&*s))?);
+            for domain in parse_search_domains(&Cow::from(&*s)) {
+                search_domains.push(domain?);
+            }
         }
         search_domains
     } else {

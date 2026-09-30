@@ -8,7 +8,10 @@
 //! Basic protocol message for DNS
 
 use alloc::{boxed::Box, fmt, vec::Vec};
-use core::{mem, ops::Deref};
+use core::{
+    mem,
+    ops::{Deref, DerefMut},
+};
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -81,7 +84,7 @@ pub struct Message {
     pub queries: Vec<Query>,
     /// Records which directly answer the query
     pub answers: Vec<Record>,
-    /// Records with describe other authoritative servers
+    /// Records which describe other authoritative servers
     ///
     /// May optionally carry the SOA record for the authoritative data in the answer section.
     pub authorities: Vec<Record>,
@@ -393,7 +396,7 @@ impl Message {
 
     /// Attempts to read the specified number of `Query`s
     pub fn read_queries(decoder: &mut BinDecoder<'_>, count: usize) -> ProtoResult<Vec<Query>> {
-        let mut queries = Vec::with_capacity(count);
+        let mut queries = Vec::with_capacity(Ord::min(count, 8));
         for _ in 0..count {
             queries.push(Query::read(decoder)?);
         }
@@ -422,8 +425,8 @@ impl Message {
         is_additional: bool,
         op: OpCode,
     ) -> Result<(Vec<Record>, Option<Edns>, Option<Box<Record<TSIG>>>), DecodeError> {
-        let mut records: Vec<Record> = Vec::with_capacity(count);
-        let mut edns: Option<Edns> = None;
+        let mut records = Vec::with_capacity(Ord::min(count, 8));
+        let mut edns = None;
         let mut sig = None;
 
         for _ in 0..count {
@@ -535,6 +538,12 @@ impl Deref for Message {
     }
 }
 
+impl DerefMut for Message {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.metadata
+    }
+}
+
 /// Returns the count written and a boolean if it was truncated
 fn count_was_truncated(result: ProtoResult<usize>) -> ProtoResult<(u16, bool)> {
     let (count, truncated) = match result {
@@ -545,9 +554,7 @@ fn count_was_truncated(result: ProtoResult<usize>) -> ProtoResult<(u16, bool)> {
 
     match u16::try_from(count) {
         Ok(count) => Ok((count, truncated)),
-        Err(_) => Err(ProtoError::Message(
-            "too many records to fit in header count",
-        )),
+        Err(_) => Err(ProtoError::from("too many records to fit in header count")),
     }
 }
 
@@ -588,24 +595,53 @@ where
     let place = encoder.place::<Header>()?;
 
     let query_count = queries.emit(encoder)?;
-    // TODO: need to do something on max records
-    //  return offset of last emitted record.
-    let answer_count = count_was_truncated(answers.emit(encoder))?;
-    let authority_count = count_was_truncated(authorities.emit(encoder))?;
-    let mut additional_count = count_was_truncated(additionals.emit(encoder))?;
+
+    let answer_count;
+    let authority_count;
+    let mut additional_count;
 
     if let Some(mut edns) = edns.cloned() {
         // need to commit the error code
         edns.set_rcode_high(metadata.response_code.high());
 
-        let count = count_was_truncated(encoder.emit_iter([&Record::from(&edns)]))?;
+        // RFC 6891 section 7: "The minimal response MUST be the DNS header, question section,
+        // and an OPT record. This MUST also occur when a truncated response (using the DNS
+        // header's TC bit) is returned."
+        //
+        // The OPT belongs in the additional section, which must follow answers and authority on
+        // the wire (parsers assign records to sections by count, not by type), so it cannot be
+        // emitted first. Instead, reserve space: the OPT's owner name is always root (one byte),
+        // so its encoded size is stable and can be measured up front.
+        let opt_record = Record::from(&edns);
+        let opt_len = {
+            let mut buf = Vec::new();
+            BinEncoder::new(&mut buf).emit_iter([&opt_record])?;
+            buf.len() as u16
+        };
+
+        let max_size = encoder.max_size();
+        encoder.set_max_size(max_size.saturating_sub(opt_len));
+
+        answer_count = count_was_truncated(answers.emit(encoder))?;
+        authority_count = count_was_truncated(authorities.emit(encoder))?;
+        additional_count = count_was_truncated(additionals.emit(encoder))?;
+
+        encoder.set_max_size(max_size);
+
+        let count = count_was_truncated(encoder.emit_iter([&opt_record]))?;
         additional_count.0 += count.0;
         additional_count.1 |= count.1;
-    } else if metadata.response_code.high() > 0 {
-        warn!(
-            "response code: {} for request: {} requires EDNS but none available",
-            metadata.response_code, metadata.id
-        );
+    } else {
+        answer_count = count_was_truncated(answers.emit(encoder))?;
+        authority_count = count_was_truncated(authorities.emit(encoder))?;
+        additional_count = count_was_truncated(additionals.emit(encoder))?;
+
+        if metadata.response_code.high() > 0 {
+            warn!(
+                "response code: {} for request: {} requires EDNS but none available",
+                metadata.response_code, metadata.id
+            );
+        }
     }
 
     // this is a little hacky, but if we are Verifying a signature, i.e. the original Message
@@ -622,9 +658,7 @@ where
         queries: match u16::try_from(query_count) {
             Ok(count) => count,
             Err(_) => {
-                return Err(ProtoError::Message(
-                    "too many queries to fit in header count",
-                ));
+                return Err(ProtoError::from("too many queries to fit in header count"));
             }
         },
         answers: answer_count.0,

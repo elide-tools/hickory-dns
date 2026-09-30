@@ -19,11 +19,10 @@ use core::str::FromStr;
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-use tinyvec::TinyVec;
+use tinyvec::{ArrayVec, TinyVec};
 
 use crate::error::{ProtoError, ProtoResult};
 use crate::rr::domain::label::{CaseInsensitive, CaseSensitive, IntoLabel, Label, LabelCmp};
-use crate::rr::domain::usage::LOCALHOST as LOCALHOST_usage;
 use crate::serialize::binary::{
     BinDecodable, BinDecoder, BinEncodable, BinEncoder, DecodeError, NameEncoding, Restrict,
 };
@@ -53,6 +52,52 @@ impl Name {
         let mut this = Self::new();
         this.is_fqdn = true;
         this
+    }
+
+    /// Create a fully qualified name from `labels`, ordered from the leftmost label
+    ///
+    /// Labels are not validated beyond their length.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a label is empty or longer than 63 bytes, or if the labels don't fit in the
+    /// inline storage of `label_data` and `label_ends`.
+    pub(crate) const fn const_new(labels: &[&str]) -> Self {
+        let mut data = [0; 32];
+        let mut ends = [0; 24];
+        let mut len = 0;
+        let mut i = 0;
+        while i < labels.len() {
+            let label = labels[i].as_bytes();
+            assert!(
+                !label.is_empty() && label.len() <= 63,
+                "invalid label length"
+            );
+
+            let mut j = 0;
+            while j < label.len() {
+                data[len] = label[j];
+                len += 1;
+                j += 1;
+            }
+
+            ends[i] = len as u8;
+            i += 1;
+        }
+
+        let Ok(label_data) = ArrayVec::try_from_array_len(data, len) else {
+            panic!("label_data does not fit in inline storage");
+        };
+
+        let Ok(label_ends) = ArrayVec::try_from_array_len(ends, labels.len()) else {
+            panic!("label_ends does not fit in inline storage");
+        };
+
+        Self {
+            is_fqdn: true,
+            label_data: TinyVec::Inline(label_data),
+            label_ends: TinyVec::Inline(label_ends),
+        }
     }
 
     /// Extend the name with the offered label, and ensure maximum name length is not exceeded.
@@ -878,7 +923,9 @@ impl Name {
     /// assert!(name.is_localhost());
     /// ```
     pub fn is_localhost(&self) -> bool {
-        LOCALHOST_usage.zone_of(self)
+        self.iter()
+            .next_back()
+            .is_some_and(|label| label.eq_ignore_ascii_case(b"localhost"))
     }
 
     /// True if the first label of this name is the wildcard, i.e. '*'
@@ -1127,6 +1174,7 @@ impl PartialEq<Self> for Name {
 impl Hash for Name {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.is_fqdn.hash(state);
+        self.label_ends.hash(state);
         // Note: case-insensitive like `PartialEq`
         self.iter()
             .flatten()
@@ -1224,24 +1272,22 @@ impl BinEncodable for Name {
 const COMPRESSED_NAME_LIMIT: usize = 120;
 
 impl<'r> BinDecodable<'r> for Name {
-    /// parses the chain of labels
-    ///  this has a max of 255 octets, with each label being less than 63.
-    ///  all names will be stored lowercase internally.
-    /// This will consume the portions of the `Vec` which it is reading...
+    /// Parses a domain name.
+    ///
+    /// The maximum length of a name is 255 octets, and the maximum length of each label is 63.
     fn read(decoder: &mut BinDecoder<'r>) -> Result<Self, DecodeError> {
         let mut name = Self::default();
-        read_inner(decoder, &mut name, None)?;
+        read_inner(decoder, &mut name)?;
         Ok(name)
     }
 }
 
-fn read_inner(
-    decoder: &mut BinDecoder<'_>,
-    name: &mut Name,
-    max_idx: Option<usize>,
-) -> Result<(), DecodeError> {
+fn read_inner(decoder: &mut BinDecoder<'_>, name: &mut Name) -> Result<(), DecodeError> {
     let mut state: LabelParseState = LabelParseState::LabelLengthOrPointer;
-    let name_start = decoder.index();
+    let mut ptr_max_idx = None;
+    let mut decoder_tmp;
+    let mut decoder = &mut *decoder;
+    let mut name_start = decoder.index();
 
     // assume all chars are utf-8. We're doing byte-by-byte operations, no endianness issues...
     // reserved: (1000 0000 aka 0800) && (0100 0000 aka 0400)
@@ -1249,8 +1295,8 @@ fn read_inner(
     // label: 03FF & slice = length; slice.next(length) = label
     // root: 0000
     loop {
-        // this protects against overlapping labels
-        if let Some(max_idx) = max_idx {
+        // this protects against overlapping labels when chasing pointers
+        if let Some(max_idx) = ptr_max_idx {
             if decoder.index() >= max_idx {
                 return Err(DecodeError::LabelOverlapsWithOther {
                     label: name_start,
@@ -1277,7 +1323,9 @@ fn read_inner(
                         // remaining six bits of the length field limit the label to 63 octets or
                         // less.
                         name.set_fqdn(true);
-                        LabelParseState::Root
+                        // need to pop() the 0 off the stack...
+                        decoder.pop()?;
+                        break;
                     }
                     None => {
                         // Valid names on the wire should end in a 0-octet, signifying the end of
@@ -1340,21 +1388,21 @@ fn read_inner(
                         ptr: e,
                     })?;
 
-                let mut pointer = decoder.clone(location);
-                read_inner(&mut pointer, name, Some(name_start))?;
+                // chase the pointer
+                ptr_max_idx = Some(name_start);
+                decoder_tmp = decoder.clone(location);
+                decoder = &mut decoder_tmp;
+                name_start = decoder.index();
+                LabelParseState::LabelLengthOrPointer
+            }
+        };
 
-                // Pointers always finish the name, break like Root.
-                break;
-            }
-            LabelParseState::Root => {
-                // need to pop() the 0 off the stack...
-                decoder.pop()?;
-                break;
-            }
+        // Early, cheap check for names that are definitely too long:
+        if name.label_data.len() >= 255 {
+            return Err(DecodeError::DomainNameTooLong(name.len()));
         }
     }
 
-    // TODO: should we consider checking this while the name is parsed?
     let len = name.len();
     if len >= 255 {
         return Err(DecodeError::DomainNameTooLong(len));
@@ -1421,7 +1469,6 @@ enum LabelParseState {
     LabelLengthOrPointer, // basically the start of the FSM
     Label,                // storing length of the label, must be < 63
     Pointer,              // location of pointer in slice,
-    Root,                 // root is the end of the labels list for an FQDN
 }
 
 impl FromStr for Name {
@@ -1661,6 +1708,31 @@ mod tests {
         let mut d = BinDecoder::new(&bytes);
 
         assert!(Name::read(&mut d).is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "std")]
+    fn test_long_pointer_chain_small_stack() {
+        // Build a buffer of the form: [0x00, ptr->0, ptr->prev, ptr->prev, ...]
+        let mut bytes = vec![0x00, 0xC0, 0x00];
+        let mut last_ptr_offset: u16 = 1;
+        for _ in 1..8000 {
+            last_ptr_offset = bytes.len() as u16 - 2;
+            bytes.extend(&u16::to_be_bytes(0xC000 | last_ptr_offset));
+        }
+
+        // Formerly a stack overflow
+        let name = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut decoder = BinDecoder::new(&bytes).clone(last_ptr_offset);
+                Name::read(&mut decoder).unwrap()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+
+        assert_eq!(name, Name::root());
     }
 
     #[test]
@@ -2543,18 +2615,31 @@ mod tests {
     #[test]
     #[cfg(feature = "std")]
     fn test_hash() {
-        // verify that two identical names with and without the trailing dot hashes to the same value
-        let mut hasher = DefaultHasher::new();
+        // verify that two identical names with and without the trailing dot don't hash to the same
+        // value
         let with_dot = Name::from_utf8("com.").unwrap();
-        with_dot.hash(&mut hasher);
-        let hash_with_dot = hasher.finish();
+        let hash_with_dot = hash(&with_dot);
 
-        let mut hasher = DefaultHasher::new();
         let without_dot = Name::from_utf8("com").unwrap();
-        without_dot.hash(&mut hasher);
-        let hash_without_dot = hasher.finish();
+        let hash_without_dot = hash(&without_dot);
         assert_ne!(with_dot, without_dot);
         assert_ne!(hash_with_dot, hash_without_dot);
+    }
+
+    #[test]
+    #[cfg(feature = "std")]
+    fn test_name_hash_label_boundaries() {
+        let ab_c = Name::parse("ab.c.", None).unwrap();
+        let a_bc = Name::parse("a.bc.", None).unwrap();
+        assert_ne!(ab_c, a_bc);
+        assert_ne!(hash(&ab_c), hash(&a_bc));
+    }
+
+    #[cfg(feature = "std")]
+    fn hash(name: &Name) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        name.hash(&mut hasher);
+        hasher.finish()
     }
 
     #[test]

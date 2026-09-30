@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 #[cfg(all(
+    feature = "recursor",
     feature = "toml",
     feature = "serde",
     any(feature = "__tls", feature = "__quic")
@@ -22,9 +23,13 @@ use std::{fs, io};
 
 use ipnet::IpNet;
 #[cfg(feature = "serde")]
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Serialize,
+    de::{self, Visitor, value::MapAccessDeserializer},
+};
 use tracing::warn;
 #[cfg(all(
+    feature = "recursor",
     feature = "toml",
     feature = "serde",
     any(feature = "__tls", feature = "__quic")
@@ -32,6 +37,7 @@ use tracing::warn;
 use tracing::{debug, info};
 
 #[cfg(all(
+    feature = "recursor",
     feature = "toml",
     feature = "serde",
     any(feature = "__tls", feature = "__quic")
@@ -46,7 +52,7 @@ use crate::proto::rr::Name;
 
 /// Configuration for the upstream nameservers to use for resolution
 #[non_exhaustive]
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct ResolverConfig {
     /// Base search domain
@@ -141,6 +147,13 @@ impl ResolverConfig {
             search,
             name_servers,
         }
+    }
+
+    /// Create a ResolverConfig from a list of name server configurations.
+    ///
+    /// No base domain for relative names will be set, and no additional search domains will be set.
+    pub fn from_name_servers(name_servers: Vec<NameServerConfig>) -> Self {
+        Self::from_parts(None, vec![], name_servers)
     }
 
     /// Take the `domain`, `search`, and `name_servers` from the config.
@@ -389,6 +402,37 @@ impl ConnectionConfig {
 }
 
 #[cfg(feature = "serde")]
+fn connection_config_protocol_parser<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ProtocolConfig, D::Error> {
+    struct ProtocolConfigVisitor;
+
+    impl<'de> Visitor<'de> for ProtocolConfigVisitor {
+        type Value = ProtocolConfig;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(r#"a string ("udp" | "tcp") or a protocol table"#)
+        }
+
+        fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+            match s {
+                "tcp" => Ok(ProtocolConfig::Tcp),
+                "udp" => Ok(ProtocolConfig::Udp),
+                _ => Err(E::custom(
+                    r#"only "tcp" and "udp" are allowed in string form!"#,
+                )),
+            }
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            ProtocolConfig::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_any(ProtocolConfigVisitor)
+}
+
+#[cfg(feature = "serde")]
 impl<'de> Deserialize<'de> for ConnectionConfig {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
@@ -396,6 +440,7 @@ impl<'de> Deserialize<'de> for ConnectionConfig {
         struct OptionalParts {
             #[serde(default)]
             port: Option<u16>,
+            #[serde(deserialize_with = "connection_config_protocol_parser")]
             protocol: ProtocolConfig,
             #[serde(default)]
             bind_addr: Option<SocketAddr>,
@@ -411,7 +456,6 @@ impl<'de> Deserialize<'de> for ConnectionConfig {
 }
 
 /// Protocol configuration
-#[allow(missing_docs)]
 #[derive(Clone, Debug, Default, PartialEq)]
 #[cfg_attr(
     feature = "serde",
@@ -419,14 +463,18 @@ impl<'de> Deserialize<'de> for ConnectionConfig {
     serde(deny_unknown_fields, rename_all = "snake_case", tag = "type")
 )]
 pub enum ProtocolConfig {
+    /// DNS over UDP
     #[default]
     Udp,
+    /// DNS over TCP
     Tcp,
+    /// DNS over TLS
     #[cfg(feature = "__tls")]
     Tls {
         /// The server name to use in the TLS handshake.
         server_name: Arc<str>,
     },
+    /// DNS over HTTP, with HTTP/2
     #[cfg(feature = "__https")]
     Https {
         /// The server name to use in the TLS handshake.
@@ -434,11 +482,13 @@ pub enum ProtocolConfig {
         /// The path (or endpoint) to use for the DNS query.
         path: Arc<str>,
     },
+    /// DNS over QUIC
     #[cfg(feature = "__quic")]
     Quic {
         /// The server name to use in the TLS handshake.
         server_name: Arc<str>,
     },
+    /// DNS over HTTP, with HTTP/3
     #[cfg(feature = "__h3")]
     H3 {
         /// The server name to use in the TLS handshake.
@@ -616,6 +666,14 @@ pub struct ResolverOpts {
         serde(default = "default_connect_timeout", with = "duration")
     )]
     pub connect_timeout: Duration,
+    /// Report the IP of the name server for query result metrics.
+    ///
+    /// When `false`, metrics are aggregated under a static "aggregate" address label to avoid
+    /// cardinality blowup. For this reason, you might want to leave this disabled when querying a
+    /// large or unbounded set of DNS servers.
+    #[cfg_attr(feature = "serde", serde(default))]
+    #[cfg(feature = "metrics")]
+    pub enable_per_name_server_metrics: bool,
 }
 
 impl ResolverOpts {
@@ -666,6 +724,8 @@ impl Default for ResolverOpts {
             deny_answers: vec![],
             edns_payload_len: default_edns_payload_len(),
             connect_timeout: default_connect_timeout(),
+            #[cfg(feature = "metrics")]
+            enable_per_name_server_metrics: false,
         }
     }
 }
@@ -787,6 +847,7 @@ pub enum OpportunisticEncryption {
 
 impl OpportunisticEncryption {
     #[cfg(all(
+        feature = "recursor",
         feature = "toml",
         feature = "serde",
         any(feature = "__tls", feature = "__quic")
@@ -1158,5 +1219,41 @@ mod tests {
         assert_eq!(code.case_randomization, json.case_randomization);
         assert_eq!(code.trust_anchor, json.trust_anchor);
         assert_eq!(code.connect_timeout, json.connect_timeout);
+        #[cfg(feature = "metrics")]
+        assert_eq!(
+            code.enable_per_name_server_metrics,
+            json.enable_per_name_server_metrics
+        );
+    }
+
+    #[test]
+    fn connection_config_protocol_forms() {
+        let config = toml::from_str::<ConnectionConfig>(r#"protocol = "udp""#).unwrap();
+        assert_eq!(config.protocol, ProtocolConfig::Udp);
+
+        let config = toml::from_str::<ConnectionConfig>(r#"protocol = "tcp""#).unwrap();
+        assert_eq!(config.protocol, ProtocolConfig::Tcp);
+
+        // The table form still works.
+        let config = toml::from_str::<ConnectionConfig>(r#"protocol = { type = "tcp" }"#).unwrap();
+        assert_eq!(config.protocol, ProtocolConfig::Tcp);
+
+        #[cfg(feature = "__tls")]
+        {
+            let config = toml::from_str::<ConnectionConfig>(
+                r#"protocol = { type = "tls", server_name = "example.com" }"#,
+            )
+            .unwrap();
+            assert_eq!(
+                config.protocol,
+                ProtocolConfig::Tls {
+                    server_name: Arc::from("example.com")
+                }
+            );
+            assert_eq!(config.port, 853);
+        }
+
+        // Only protocols without additional fields have a string form.
+        assert!(toml::from_str::<ConnectionConfig>(r#"protocol = "quic""#).is_err());
     }
 }

@@ -12,6 +12,7 @@
 #[cfg(target_os = "android")]
 use core::error::Error;
 use core::num::ParseIntError;
+use std::borrow::Cow;
 use std::io;
 use std::sync::Arc;
 
@@ -25,7 +26,7 @@ use crate::proto::ProtoError;
 use crate::proto::dnssec::Proof;
 use crate::proto::op::{DnsResponse, Query, ResponseCode};
 use crate::proto::rr::RData;
-use crate::proto::rr::{Record, RecordRef, RecordType, rdata::SOA};
+use crate::proto::rr::{DNSClass, Name, Record, RecordType, rdata::SOA};
 use crate::proto::serialize::binary::DecodeError;
 
 /// The error type for network protocol errors (UDP, TCP, QUIC, H2, H3)
@@ -49,6 +50,17 @@ pub enum NetError {
     #[error("DNS error: {0}")]
     Dns(#[from] DnsError),
 
+    /// An upstream response contained a record whose class did not match the IN query class.
+    #[error("foreign class record in response: {record_name} {record_class} {record_type}")]
+    ForeignClassRecord {
+        /// The name of the offending record.
+        record_name: Name,
+        /// The class of the offending record.
+        record_class: DNSClass,
+        /// The type of the offending record.
+        record_type: RecordType,
+    },
+
     /// An HTTP/2 related error
     #[error("H2 error: {0}")]
     #[cfg(feature = "__https")]
@@ -58,26 +70,6 @@ pub enum NetError {
     #[error("H3 error: {0}")]
     #[cfg(feature = "__h3")]
     H3(Arc<h3::error::StreamError>),
-
-    /// An error with an arbitrary message, referenced as &'static str
-    #[error("{0}")]
-    Message(&'static str),
-
-    /// An error with an arbitrary message, stored as String
-    #[error("{0}")]
-    Msg(String),
-
-    /// Unable to parse header value as number
-    #[error("unable to parse number: {0}")]
-    ParseInt(#[from] ParseIntError),
-
-    /// No connections available
-    #[error("no connections available")]
-    NoConnections,
-
-    /// Protocol error from higher layers
-    #[error("protocol error: {0}")]
-    Proto(#[from] ProtoError),
 
     // foreign
     /// An error got returned from IO
@@ -89,9 +81,36 @@ pub enum NetError {
     #[error("JNI error: {0}")]
     Jni(Arc<dyn Error + Send + Sync>),
 
-    /// A request timed out
-    #[error("request timed out")]
-    Timeout,
+    /// An error with an arbitrary message
+    #[error("{0}")]
+    Message(Cow<'static, str>),
+
+    /// No connections available
+    #[error("no connections available")]
+    NoConnections,
+
+    /// Unable to parse header value as number
+    #[error("unable to parse number: {0}")]
+    ParseInt(#[from] ParseIntError),
+
+    /// Protocol error from higher layers
+    #[error("protocol error: {0}")]
+    Proto(#[from] ProtoError),
+
+    /// Case randomization is enabled, and a server did not echo a query name back with the same
+    /// case.
+    #[error("case of query name in response did not match")]
+    QueryCaseMismatch,
+
+    /// A quic message id should always be 0
+    #[cfg(feature = "__quic")]
+    #[error("quic messages should always be 0, got: {0}")]
+    QuicMessageIdNot0(u16),
+
+    /// A Quinn (QUIC) configuration error occurred
+    #[cfg(feature = "__quic")]
+    #[error("error constructing quic configuration: {0}")]
+    QuinnConfigError(#[from] quinn::ConfigError),
 
     /// A Quinn (Quic) connection error occurred
     #[cfg(feature = "__quic")]
@@ -103,11 +122,6 @@ pub enum NetError {
     #[error("error with quic connection: {0}")]
     QuinnConnection(#[from] quinn::ConnectionError),
 
-    /// A Quinn (QUIC) write error occurred
-    #[cfg(feature = "__quic")]
-    #[error("error writing to quic connection: {0}")]
-    QuinnWriteError(#[from] quinn::WriteError),
-
     /// A Quinn (QUIC) read error occurred
     #[cfg(feature = "__quic")]
     #[error("error writing to quic read: {0}")]
@@ -117,11 +131,6 @@ pub enum NetError {
     #[cfg(feature = "__quic")]
     #[error("referenced a closed QUIC stream: {0}")]
     QuinnStreamError(#[from] quinn::ClosedStream),
-
-    /// A Quinn (QUIC) configuration error occurred
-    #[cfg(feature = "__quic")]
-    #[error("error constructing quic configuration: {0}")]
-    QuinnConfigError(#[from] quinn::ConfigError),
 
     /// QUIC TLS config must include an AES-128-GCM cipher suite
     #[cfg(feature = "__quic")]
@@ -133,20 +142,28 @@ pub enum NetError {
     #[error("an unknown quic stream was used")]
     QuinnUnknownStreamError,
 
-    /// A quic message id should always be 0
+    /// A Quinn (QUIC) write error occurred
     #[cfg(feature = "__quic")]
-    #[error("quic messages should always be 0, got: {0}")]
-    QuicMessageIdNot0(u16),
+    #[error("error writing to quic connection: {0}")]
+    QuinnWriteError(#[from] quinn::WriteError),
+
+    /// A request was too large
+    #[cfg(any(feature = "__https", feature = "__h3"))]
+    #[error("request too large")]
+    RequestTooLarge,
 
     /// A Rustls error occurred
     #[cfg(feature = "__tls")]
     #[error("rustls construction error: {0}")]
     RustlsError(#[from] rustls::Error),
 
-    /// Case randomization is enabled, and a server did not echo a query name back with the same
-    /// case.
-    #[error("case of query name in response did not match")]
-    QueryCaseMismatch,
+    /// A request timed out
+    #[error("request timed out")]
+    Timeout,
+
+    /// Received a truncated response
+    #[error("response was truncated; TCP already tried or no other transport available")]
+    Truncated,
 }
 
 impl NetError {
@@ -168,12 +185,138 @@ impl NetError {
         matches!(self, Self::Dns(DnsError::NoRecordsFound { .. }))
     }
 
+    /// Returns true for a transport-level connection error: the connection was
+    /// closed, reset, or refused, as opposed to a timeout or a server-side (DNS)
+    /// error.
+    pub fn is_connection_closed(&self) -> bool {
+        match self {
+            #[cfg(feature = "__https")]
+            Self::H2(err) => {
+                err.is_io() || err.is_go_away() || err.reason() == Some(h2::Reason::REFUSED_STREAM)
+            }
+            #[cfg(feature = "__h3")]
+            Self::H3(err) => err.is_h3_no_error(),
+            Self::Io(err) => matches!(
+                err.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::NotConnected
+                    | io::ErrorKind::UnexpectedEof
+            ),
+            #[cfg(feature = "__quic")]
+            Self::QuinnConnection(err) => matches!(
+                err,
+                quinn::ConnectionError::ConnectionClosed(_)
+                    | quinn::ConnectionError::ApplicationClosed(_)
+                    | quinn::ConnectionError::Reset
+            ),
+            _ => false,
+        }
+    }
+
     /// Returns the SOA record, if the error contains one
     #[inline]
     pub fn into_soa(self) -> Option<Box<Record<SOA>>> {
         match self {
             Self::Dns(DnsError::NoRecordsFound(NoRecords { soa, .. })) => soa,
             _ => None,
+        }
+    }
+
+    /// Returns a representative string of the error for use as a metrics label.
+    pub fn as_metrics_label(&self) -> &'static str {
+        match self {
+            Self::Busy => "busy",
+            #[cfg(any(feature = "__https", feature = "__h3"))]
+            Self::Decode(_) => "http_header_decode",
+            Self::Dns(dns_err) => dns_err.as_metrics_label(),
+            #[cfg(feature = "__https")]
+            Self::H2(_) => "http2",
+            #[cfg(feature = "__h3")]
+            Self::H3(_) => "http3",
+            Self::ParseInt(_) => "parse_header_value",
+            Self::NoConnections => "no_connections",
+            Self::Proto(_) => "proto",
+            Self::Io(e) => {
+                use std::io::ErrorKind::*;
+                match e.kind() {
+                    NotFound => "io_not_found",
+                    PermissionDenied => "io_permission_denied",
+                    ConnectionRefused => "io_connection_refused",
+                    ConnectionReset => "io_connection_reset",
+                    HostUnreachable => "io_host_unreachable",
+                    NetworkUnreachable => "io_network_unreachable",
+                    ConnectionAborted => "io_connection_aborted",
+                    NotConnected => "io_not_connected",
+                    AddrInUse => "io_addr_in_use",
+                    AddrNotAvailable => "io_addr_not_available",
+                    NetworkDown => "io_network_down",
+                    BrokenPipe => "io_broken_pipe",
+                    AlreadyExists => "io_already_exists",
+                    WouldBlock => "io_would_block",
+                    InvalidInput => "io_invalid_input",
+                    InvalidData => "io_invalid_data",
+                    TimedOut => "io_timed_out",
+                    WriteZero => "io_write_zero",
+                    QuotaExceeded => "io_quota_exceeded",
+                    ResourceBusy => "io_resource_busy",
+                    Deadlock => "io_deadlock",
+                    Interrupted => "io_interrupted",
+                    Unsupported => "io_unsupported",
+                    OutOfMemory => "io_out_of_memory",
+                    Other => "io_other",
+
+                    // It's highly unlikely that any of these would actually be returned.
+                    NotADirectory => "io_not_a_directory",
+                    IsADirectory => "io_is_a_directory",
+                    DirectoryNotEmpty => "io_directory_not_empty",
+                    ReadOnlyFilesystem => "io_read_only_filesystem",
+                    StaleNetworkFileHandle => "io_stale_network_file_handle",
+                    StorageFull => "io_storage_full",
+                    NotSeekable => "io_not_seekable",
+                    FileTooLarge => "io_file_too_large",
+                    ExecutableFileBusy => "io_executable_file_busy",
+                    CrossesDevices => "io_crosses_devices",
+                    TooManyLinks => "io_too_many_links",
+                    InvalidFilename => "io_invalid_filename",
+                    ArgumentListTooLong => "io_argument_list_too_long",
+                    UnexpectedEof => "io_unexpected_eof",
+
+                    _ => "io_unknown",
+                }
+            }
+            #[cfg(target_os = "android")]
+            Self::Jni(_) => "jni",
+            #[cfg(any(feature = "__https", feature = "__h3"))]
+            Self::RequestTooLarge => "request_too_large",
+            Self::Timeout => "timeout",
+            #[cfg(feature = "__quic")]
+            Self::QuinnConnect(_) => "quic_connect",
+            #[cfg(feature = "__quic")]
+            Self::QuinnConnection(_) => "quic_connection",
+            #[cfg(feature = "__quic")]
+            Self::QuinnWriteError(_) => "quic_write",
+            #[cfg(feature = "__quic")]
+            Self::QuinnReadError(_) => "quic_read",
+            #[cfg(feature = "__quic")]
+            Self::QuinnStreamError(_) => "quic_stream",
+            #[cfg(feature = "__quic")]
+            Self::QuinnConfigError(_) => "quic_config",
+            #[cfg(feature = "__quic")]
+            Self::QuinnTlsConfigError(_) => "quic_tls_config_error",
+            #[cfg(feature = "__quic")]
+            Self::QuinnUnknownStreamError => "quic_unknown_stream",
+            #[cfg(feature = "__quic")]
+            Self::QuicMessageIdNot0(_) => "quic_message_id_not_0",
+            #[cfg(feature = "__tls")]
+            Self::RustlsError(_) => "tls",
+            Self::QueryCaseMismatch => "query_case_mismatch",
+            Self::ForeignClassRecord { .. } => "foreign_class_record",
+            Self::Truncated => "truncated",
+
+            // Don't report these because the format is arbitrary, and possibly dynamic.
+            Self::Message(_) => "message",
         }
     }
 }
@@ -222,13 +365,13 @@ impl From<io::Error> for NetError {
 
 impl From<String> for NetError {
     fn from(msg: String) -> Self {
-        Self::Msg(msg)
+        Self::Message(msg.into())
     }
 }
 
 impl From<&'static str> for NetError {
     fn from(msg: &'static str) -> Self {
-        Self::Message(msg)
+        Self::Message(msg.into())
     }
 }
 
@@ -254,6 +397,9 @@ pub enum DnsError {
         /// DNSSEC proof of the record
         proof: Proof,
     },
+    /// DNSSEC validation failure
+    #[error("DNSSEC validation failed")]
+    DnssecBogus,
 }
 
 impl DnsError {
@@ -262,81 +408,111 @@ impl DnsError {
         use ResponseCode::*;
         debug!("response: {}", *response);
 
-        match response.response_code {
-                Refused => Err(Self::ResponseCode(Refused)),
-                code @ ServFail
-                | code @ FormErr
-                | code @ NotImp
-                | code @ YXDomain
-                | code @ YXRRSet
-                | code @ NXRRSet
-                | code @ NotAuth
-                | code @ NotZone
-                | code @ BADVERS
-                | code @ BADSIG
-                | code @ BADKEY
-                | code @ BADTIME
-                | code @ BADMODE
-                | code @ BADNAME
-                | code @ BADALG
-                | code @ BADTRUNC
-                | code @ BADCOOKIE => Err(Self::ResponseCode(code)),
-                // Some NXDOMAIN responses contain CNAME referrals, that will not be an error
-                code @ NXDomain |
-                // No answers are available, CNAME referrals are not failures
-                code @ NoError
-                if !response.contains_answer() && !response.truncation => {
-                    // TODO: if authoritative, this is cacheable, store a TTL (currently that requires time, need a "now" here)
-                    // let valid_until = if response.authoritative() { now + response.negative_ttl() };
-                    let soa = response.soa().as_ref().map(RecordRef::to_owned);
+        let response_code = match response.response_code {
+            Refused => return Err(Self::ResponseCode(Refused)),
+            code @ ServFail
+            | code @ FormErr
+            | code @ NotImp
+            | code @ YXDomain
+            | code @ YXRRSet
+            | code @ NXRRSet
+            | code @ NotAuth
+            | code @ NotZone
+            | code @ BADVERS
+            | code @ BADSIG
+            | code @ BADKEY
+            | code @ BADTIME
+            | code @ BADMODE
+            | code @ BADNAME
+            | code @ BADALG
+            | code @ BADTRUNC
+            | code @ BADCOOKIE => return Err(Self::ResponseCode(code)),
+            // Note that some NXDOMAIN and NOERROR responses contain CNAME records in the answer
+            // section, those will not be treated as an error.
+            code @ NXDomain | code @ NoError
+                if !response.contains_answer() && !response.truncation =>
+            {
+                code
+            }
+            NXDomain | NoError | Unknown(_) => return Ok(response),
+        };
 
-                    // Collect any referral nameservers and associated glue records
-                    let mut referral_name_servers = vec![];
-                    for ns in response.authorities.iter().filter(|ns| ns.record_type() == RecordType::NS) {
-                        let glue = response
-                            .additionals
-                            .iter()
-                            .filter_map(|record| {
-                                if let RData::NS(ns_data) = &ns.data {
-                                    if record.name == **ns_data && matches!(&record.data, RData::A(_) | RData::AAAA(_)) {
-                                        return Some(Record::to_owned(record));
-                                    }
-                                }
-
-                                None
-                            })
-                            .collect::<Vec<Record>>();
-                        referral_name_servers.push(ForwardNSData { ns: Record::to_owned(ns), glue: glue.into() })
+        // Collect any referral nameservers and associated glue records
+        let mut referral_name_servers = vec![];
+        for ns in response
+            .authorities
+            .iter()
+            .filter(|ns| ns.record_type() == RecordType::NS)
+        {
+            let glue = response
+                .additionals
+                .iter()
+                .filter_map(|record| {
+                    if let RData::NS(ns_data) = &ns.data {
+                        if record.name == **ns_data
+                            && matches!(&record.data, RData::A(_) | RData::AAAA(_))
+                        {
+                            return Some(Record::to_owned(record));
+                        }
                     }
 
-                    let option_ns = if !referral_name_servers.is_empty() {
-                        Some(referral_name_servers.into())
-                    } else {
-                        None
-                    };
+                    None
+                })
+                .collect::<Vec<Record>>();
+            referral_name_servers.push(ForwardNSData {
+                ns: Record::to_owned(ns),
+                glue: glue.into(),
+            })
+        }
 
-                    let authorities = if !response.authorities.is_empty() {
-                        Some(response.authorities.to_owned().into())
-                    } else {
-                        None
-                    };
+        Err(Self::NoRecordsFound(NoRecords {
+            soa: response.soa().as_ref().map(|soa| Box::new(soa.to_owned())),
+            ns: (!referral_name_servers.is_empty()).then(|| Arc::from(referral_name_servers)),
+            negative_ttl: response.negative_ttl(),
+            authorities: (!response.authorities.is_empty())
+                .then(|| Arc::from(response.authorities.to_owned())),
+            query: Box::new(
+                response
+                    .into_message()
+                    .queries
+                    .drain(..)
+                    .next()
+                    .unwrap_or_else(Query::root),
+            ),
+            response_code,
+        }))
+    }
 
-                    let negative_ttl = response.negative_ttl();
-                    let query = response.into_message().queries.drain(..).next().unwrap_or_else(Query::root);
-
-                    Err(Self::NoRecordsFound(NoRecords {
-                        query: Box::new(query),
-                        soa: soa.map(Box::new),
-                        ns: option_ns,
-                        negative_ttl,
-                        response_code: code,
-                        authorities,
-                    }))
-                }
-                NXDomain
-                | NoError
-                | Unknown(_) => Ok(response),
-            }
+    /// Returns the DNS error as a representative string for use as a metrics label.
+    pub fn as_metrics_label(&self) -> &'static str {
+        use hickory_proto::op::ResponseCode::*;
+        match self {
+            Self::ResponseCode(NoError) => "dns_response_code_noerror",
+            Self::ResponseCode(FormErr) => "dns_response_code_formerror",
+            Self::ResponseCode(ServFail) => "dns_response_code_servfail",
+            Self::ResponseCode(NXDomain) => "dns_response_code_nxdomain",
+            Self::ResponseCode(NotImp) => "dns_response_code_notimp",
+            Self::ResponseCode(Refused) => "dns_response_code_refused",
+            Self::ResponseCode(YXDomain) => "dns_response_code_yxdomain",
+            Self::ResponseCode(YXRRSet) => "dns_response_code_yxrrset",
+            Self::ResponseCode(NXRRSet) => "dns_response_code_nxrrset",
+            Self::ResponseCode(NotAuth) => "dns_response_code_notauth",
+            Self::ResponseCode(NotZone) => "dns_response_code_notzone",
+            Self::ResponseCode(BADVERS) => "dns_response_code_badvers",
+            Self::ResponseCode(BADSIG) => "dns_response_code_badsig",
+            Self::ResponseCode(BADKEY) => "dns_response_code_badkey",
+            Self::ResponseCode(BADTIME) => "dns_response_code_badtime",
+            Self::ResponseCode(BADMODE) => "dns_response_code_badmode",
+            Self::ResponseCode(BADNAME) => "dns_response_code_badname",
+            Self::ResponseCode(BADALG) => "dns_response_code_badalg",
+            Self::ResponseCode(BADTRUNC) => "dns_response_code_badtrunc",
+            Self::ResponseCode(BADCOOKIE) => "dns_response_code_badcookie",
+            Self::ResponseCode(Unknown(_)) => "dns_response_code_unknown",
+            Self::NoRecordsFound(_) => "dns_no_records",
+            #[cfg(feature = "__dnssec")]
+            Self::Nsec { .. } => "dns_nsec",
+            Self::DnssecBogus => "dns_dnssec_bogus",
+        }
     }
 }
 
@@ -382,4 +558,52 @@ pub struct ForwardNSData {
     pub ns: Record,
     /// Any glue records associated with the referant NS record.
     pub glue: Arc<[Record]>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_connection_closed_io_kinds() {
+        for kind in [
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::NotConnected,
+            io::ErrorKind::UnexpectedEof,
+        ] {
+            assert!(
+                NetError::from(io::Error::from(kind)).is_connection_closed(),
+                "{kind:?}"
+            );
+        }
+
+        assert!(
+            !NetError::from(io::Error::from(io::ErrorKind::PermissionDenied))
+                .is_connection_closed()
+        );
+        assert!(!NetError::Timeout.is_connection_closed());
+        assert!(!NetError::from("server error").is_connection_closed());
+    }
+
+    #[cfg(feature = "__https")]
+    #[test]
+    fn is_connection_closed_h2() {
+        // REFUSED_STREAM: the server never processed the request, so it's safe to retry.
+        assert!(NetError::from(h2::Error::from(h2::Reason::REFUSED_STREAM)).is_connection_closed());
+        // A protocol error mid-exchange is not a clean connection-closed signal.
+        assert!(
+            !NetError::from(h2::Error::from(h2::Reason::INTERNAL_ERROR)).is_connection_closed()
+        );
+    }
+
+    #[cfg(feature = "__quic")]
+    #[test]
+    fn is_connection_closed_quic_excludes_timeout() {
+        assert!(NetError::QuinnConnection(quinn::ConnectionError::Reset).is_connection_closed());
+        assert!(
+            !NetError::QuinnConnection(quinn::ConnectionError::TimedOut).is_connection_closed()
+        );
+    }
 }

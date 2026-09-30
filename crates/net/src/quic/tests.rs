@@ -8,26 +8,19 @@
 #![allow(clippy::print_stdout)] // this is a test module
 
 use core::{net::SocketAddr, str::FromStr};
+use std::println;
 use std::sync::Arc;
-use std::{env, path::Path, println};
 
 use futures_util::StreamExt;
-use rustls::{
-    ClientConfig, KeyLogFile,
-    pki_types::{
-        CertificateDer, PrivateKeyDer,
-        pem::{self, PemObject},
-    },
-    sign::{CertifiedKey, SingleCertAndKey},
-};
-use test_support::subscribe;
+use rustls::{ClientConfig, KeyLogFile, sign::SingleCertAndKey};
+use test_support::{TestCertificates, subscribe};
 
 use crate::{
     proto::{
         op::{Message, Query},
         rr::{Name, RecordType},
     },
-    quic::QuicClientStreamBuilder,
+    quic::{QuicClientStreamBuilder, QuicStreams},
     tls::default_provider,
     xfer::DnsRequestSender,
 };
@@ -35,13 +28,15 @@ use crate::{
 use super::quic_server::QuicServer;
 
 async fn server_responder(mut server: QuicServer) {
-    while let Some((mut conn, addr)) = server
-        .next()
-        .await
-        .expect("failed to get next quic session")
-    {
-        println!("received client request {addr}");
+    while let Some(incoming) = server.next().await {
+        println!("received client request {}", incoming.remote_address());
 
+        let connecting = incoming
+            .accept()
+            .expect("failed to accept next quic connection");
+        let mut conn = QuicStreams::new(connecting)
+            .await
+            .expect("failed to establish next quic connection");
         while let Some(stream) = conn.next().await {
             let mut stream = stream.expect("new client stream failed");
 
@@ -63,20 +58,8 @@ async fn test_quic_stream() {
         .run_until(async move {
             subscribe();
 
-            let server_path =
-                env::var("TDNS_WORKSPACE_ROOT").unwrap_or_else(|_| "../..".to_owned());
-            println!("using server src path: {server_path}");
-
-            let ca = read_certs(format!("{server_path}/tests/test-data/ca.pem")).unwrap();
-            let cert_chain = read_certs(format!("{server_path}/tests/test-data/cert.pem")).unwrap();
-
-            let key =
-                PrivateKeyDer::from_pem_file(format!("{server_path}/tests/test-data/cert.key"))
-                    .unwrap();
-
-            let certificate_and_key = SingleCertAndKey::from(
-                CertifiedKey::from_der(cert_chain, key, &default_provider()).unwrap(),
-            );
+            let certificates = TestCertificates::generate();
+            let certificate_and_key = SingleCertAndKey::from(certificates.certified_key());
 
             // All testing is only done on local addresses, construct the server
             let quic_ns = QuicServer::new(
@@ -93,7 +76,7 @@ async fn test_quic_stream() {
 
             // now construct the client
             let mut roots = rustls::RootCertStore::empty();
-            let (_, ignored) = roots.add_parsable_certificates(ca.into_iter());
+            let (_, ignored) = roots.add_parsable_certificates([certificates.ca.der().clone()]);
             assert_eq!(ignored, 0);
 
             let mut client_config =
@@ -139,8 +122,4 @@ async fn test_quic_stream() {
             server_join.abort();
         })
         .await
-}
-
-fn read_certs(cert_path: impl AsRef<Path>) -> Result<Vec<CertificateDer<'static>>, pem::Error> {
-    CertificateDer::pem_file_iter(cert_path)?.collect::<Result<Vec<_>, _>>()
 }

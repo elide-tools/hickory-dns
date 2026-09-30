@@ -14,27 +14,24 @@ use core::fmt;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-use data_encoding::{Encoding, Specification};
-use once_cell::sync::Lazy;
+use data_encoding::Encoding;
 
 use crate::{
     error::ProtoResult,
     rr::{RData, RecordData, RecordDataDecodable, RecordType},
     serialize::{
-        binary::{BinDecoder, BinEncodable, BinEncoder, DecodeError, Restrict, RestrictedMath},
+        binary::{BinDecoder, BinEncodable, BinEncoder, DecodeError},
         txt::ParseError,
     },
 };
 
 /// HEX formatting specific to TLSA, SMIMEA and SSHFP encodings
-pub static HEX: Lazy<Encoding> = Lazy::new(|| {
-    let mut spec = Specification::new();
-    spec.symbols.push_str("0123456789abcdef");
-    spec.ignore.push_str(" \t\r\n");
-    spec.translate.from.push_str("ABCDEF");
-    spec.translate.to.push_str("abcdef");
-    spec.encoding().expect("error in sshfp HEX encoding")
-});
+pub static HEX: Encoding = data_encoding_macro::new_encoding! {
+    symbols: "0123456789abcdef",
+    ignore: " \t\r\n",
+    translate_from: "ABCDEF",
+    translate_to: "abcdef",
+};
 
 /// [RFC 4255](https://tools.ietf.org/html/rfc4255#section-3.1)
 ///
@@ -115,7 +112,7 @@ impl SSHFP {
         mut tokens: I,
     ) -> Result<Self, ParseError> {
         fn missing_field<E: From<ParseError>>(field: &str) -> E {
-            ParseError::Msg(format!("SSHFP {field} field missing")).into()
+            ParseError::from(format!("SSHFP {field} field missing")).into()
         }
         let (algorithm, fingerprint_type) = {
             let mut parse_u8 = |field: &str| {
@@ -136,9 +133,10 @@ impl SSHFP {
                 .ok_or_else(|| missing_field::<ParseError>("fingerprint"))?
                 .as_bytes(),
         )?;
-        Some(Self::new(algorithm, fingerprint_type, fingerprint))
-            .filter(|_| tokens.next().is_none())
-            .ok_or(ParseError::Message("too many fields for SSHFP"))
+        if tokens.next().is_some() {
+            return Err(ParseError::from("too many fields for SSHFP"));
+        }
+        Ok(Self::new(algorithm, fingerprint_type, fingerprint))
     }
 }
 
@@ -284,15 +282,10 @@ impl BinEncodable for SSHFP {
 }
 
 impl<'r> RecordDataDecodable<'r> for SSHFP {
-    fn read_data(decoder: &mut BinDecoder<'r>, length: Restrict<u16>) -> Result<Self, DecodeError> {
+    fn read_data(decoder: &mut BinDecoder<'r>) -> Result<Self, DecodeError> {
         let algorithm = decoder.read_u8()?.unverified().into();
         let fingerprint_type = decoder.read_u8()?.unverified().into();
-        let fingerprint_len = length
-            .map(|l| l as usize)
-            .checked_sub(2)
-            .map_err(|len| DecodeError::IncorrectRDataLengthRead { read: 2, len })?
-            .unverified();
-        let fingerprint = decoder.read_vec(fingerprint_len)?.unverified();
+        let fingerprint = decoder.read_vec_to_end().unverified();
         Ok(SSHFP::new(algorithm, fingerprint_type, fingerprint))
     }
 }
@@ -387,8 +380,7 @@ mod tests {
         assert_eq!(bytes, &result);
 
         let mut decoder = BinDecoder::new(result);
-        let read_rdata = SSHFP::read_data(&mut decoder, Restrict::new(result.len() as u16))
-            .expect("failed to read SSHFP");
+        let read_rdata = SSHFP::read_data(&mut decoder).expect("failed to read SSHFP");
         assert_eq!(read_rdata, rdata)
     }
 

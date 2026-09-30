@@ -155,7 +155,7 @@ impl CSYNC {
         let mut record_types = BTreeSet::new();
 
         for token in tokens {
-            record_types.insert(RecordType::from_str(token)?);
+            record_types.insert(RecordType::from_str(&token.to_uppercase())?);
         }
 
         Ok(Self::new(soa_serial, immediate, soa_minimum, record_types))
@@ -205,9 +205,7 @@ impl BinEncodable for CSYNC {
 }
 
 impl<'r> RecordDataDecodable<'r> for CSYNC {
-    fn read_data(decoder: &mut BinDecoder<'r>, length: Restrict<u16>) -> Result<Self, DecodeError> {
-        let start_idx = decoder.index();
-
+    fn read_data(decoder: &mut BinDecoder<'r>) -> Result<Self, DecodeError> {
         let soa_serial = decoder.read_u32()?.unverified();
 
         let flags: u16 = decoder
@@ -218,21 +216,7 @@ impl<'r> RecordDataDecodable<'r> for CSYNC {
         let immediate: bool = flags & 0b0000_0001 == 0b0000_0001;
         let soa_minimum: bool = flags & 0b0000_0010 == 0b0000_0010;
         let reserved_flags = flags & 0b1111_1111_1111_1100;
-
-        let offset = u16::try_from(decoder.index() - start_idx).map_err(|_| {
-            DecodeError::IncorrectRDataLengthRead {
-                read: decoder.index() - start_idx,
-                len: u16::MAX as usize,
-            }
-        })?;
-        let bit_map_len =
-            length
-                .checked_sub(offset)
-                .map_err(|len| DecodeError::IncorrectRDataLengthRead {
-                    read: offset as usize,
-                    len: len as usize,
-                })?;
-        let type_bit_maps = RecordTypeSet::read_data(decoder, bit_map_len)?;
+        let type_bit_maps = RecordTypeSet::read_data(decoder)?;
 
         Ok(Self {
             soa_serial,
@@ -266,8 +250,8 @@ impl fmt::Display for CSYNC {
         write!(
             f,
             "{soa_serial} {flags}",
-            soa_serial = &self.soa_serial,
-            flags = &self.flags(),
+            soa_serial = self.soa_serial,
+            flags = self.flags(),
         )?;
 
         for ty in self.type_bit_maps.iter() {
@@ -304,8 +288,7 @@ mod tests {
         println!("bytes: {bytes:?}");
 
         let mut decoder: BinDecoder<'_> = BinDecoder::new(bytes);
-        let restrict = Restrict::new(bytes.len() as u16);
-        let read_rdata = CSYNC::read_data(&mut decoder, restrict).expect("Decoding error");
+        let read_rdata = CSYNC::read_data(&mut decoder).expect("Decoding error");
         assert_eq!(rdata, read_rdata);
     }
 
@@ -323,5 +306,13 @@ mod tests {
         // IN CSYNC NS
         assert!(CSYNC::from_tokens(vec!["NS"].into_iter()).is_err());
         assert!(CSYNC::from_tokens(vec![].into_iter()).is_err());
+    }
+
+    #[test]
+    fn lowercase_type() {
+        assert!(matches!(
+            CSYNC::from_tokens(vec!["1", "1", "p"].into_iter()).unwrap_err(),
+            ParseError::Proto(ProtoError::Decode(DecodeError::UnknownRecordTypeStr(_))),
+        ));
     }
 }

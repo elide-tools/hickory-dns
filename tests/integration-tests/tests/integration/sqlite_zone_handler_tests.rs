@@ -58,8 +58,7 @@ async fn test_search() {
             let example = create_example();
             let origin = example.origin().clone();
 
-            let mut query = Query::root();
-            query.set_name(origin.into());
+            let query = Query::new(origin.into(), RecordType::A);
             let request = Request::from_message(
                 MessageRequest::mock(*TEST_METADATA, query),
                 SocketAddr::from((Ipv4Addr::LOCALHOST, 53)),
@@ -93,8 +92,7 @@ async fn test_search_www() {
             let example = create_example();
             let www_name = Name::parse("www.example.com.", None).unwrap();
 
-            let mut query = Query::root();
-            query.set_name(www_name);
+            let query = Query::new(www_name, RecordType::A);
             let request = Request::from_message(
                 MessageRequest::mock(*TEST_METADATA, query),
                 SocketAddr::from((Ipv4Addr::LOCALHOST, 53)),
@@ -220,11 +218,14 @@ async fn test_zone_handler() {
                 Record::from_rdata(
                     handler.origin().clone().into(),
                     60,
-                    RData::TXT(TXT::new(vec![
-                        "$Id: example.com 4415 2015-08-24 \
+                    RData::TXT(
+                        TXT::try_from(
+                            "$Id: example.com 4415 2015-08-24 \
                  20:12:23Z davids $"
-                            .to_string(),
-                    ])),
+                                .to_string(),
+                        )
+                        .unwrap()
+                    ),
                 )
             );
 
@@ -544,7 +545,7 @@ async fn test_update() {
                 Record::from_rdata(
                     www_name.clone(),
                     86400,
-                    RData::TXT(TXT::new(vec!["v=spf1 -all".to_string()])),
+                    RData::TXT(TXT::try_from("v=spf1 -all".to_string()).unwrap()),
                 ),
                 Record::from_rdata(www_name.clone(), 86400, RData::A(A::new(93, 184, 215, 14))),
                 Record::from_rdata(
@@ -752,7 +753,7 @@ async fn test_update() {
                 Record::from_rdata(
                     www_name.clone(),
                     86400,
-                    RData::TXT(TXT::new(vec!["v=spf1 -all".to_string()])),
+                    RData::TXT(TXT::try_from("v=spf1 -all".to_string()).unwrap()),
                 ),
                 Record::from_rdata(
                     www_name.clone(),
@@ -1162,10 +1163,7 @@ fn test_tsig_signer(key_name: Name) -> TSigner {
 
 #[cfg(feature = "__dnssec")]
 fn test_update_message(name: Name) -> Message {
-    let mut q = Query::root();
-    q.set_name(name.clone());
-    q.set_query_class(DNSClass::IN);
-    q.set_query_type(RecordType::SOA);
+    let q = Query::new(name.clone(), RecordType::SOA);
 
     let add_rec = Record::from_rdata(name, 3600, RData::A(A::new(192, 168, 1, 10)));
     let mut message = Message::query();
@@ -1176,7 +1174,6 @@ fn test_update_message(name: Name) -> Message {
 
 #[cfg(feature = "__dnssec")]
 #[tokio::test(flavor = "current_thread")]
-#[allow(clippy::uninlined_format_args)]
 async fn test_zone_signing() {
     tokio::task::LocalSet::new()
         .run_until(async move {
@@ -1234,8 +1231,7 @@ async fn test_zone_signing() {
                             }
                         })
                         .any(|rrsig| rrsig.input().type_covered == record.record_type()),
-                    "record type not covered: {:?}",
-                    record
+                    "record type not covered: {record:?}"
                 );
             }
         })

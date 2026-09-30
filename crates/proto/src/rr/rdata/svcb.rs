@@ -29,10 +29,7 @@ use crate::{
         rdata::{A, AAAA},
     },
     serialize::{
-        binary::{
-            BinDecodable, BinDecoder, BinEncodable, BinEncoder, DecodeError, RDataEncoding,
-            Restrict, RestrictedMath,
-        },
+        binary::{BinDecodable, BinDecoder, BinEncodable, BinEncoder, DecodeError, RDataEncoding},
         txt::{Lexer, ParseError, Token},
     },
 };
@@ -232,6 +229,10 @@ impl SVCB {
             // get the value, and remove any quotes
             let mut value = key_value.next();
             if let Some(value) = value.as_mut() {
+                if *value == "\"" {
+                    return Err(ParseError::from("SVCB SvcbParams cannot be a single quote"));
+                }
+
                 if value.starts_with('"') && value.ends_with('"') {
                     *value = &value[1..value.len() - 1];
                 }
@@ -264,7 +265,7 @@ fn parse_value(key: SvcParamKey, value: Option<&str>) -> Result<SvcParamValue, P
         SvcParamKey::Ipv6Hint => parse_ipv6_hint(value),
         SvcParamKey::EchConfigList => parse_ech_config(value),
         SvcParamKey::Key(_) => parse_unknown(value),
-        SvcParamKey::Key65535 | SvcParamKey::Unknown(_) => Err(ParseError::Message(
+        SvcParamKey::Key65535 | SvcParamKey::Unknown(_) => Err(ParseError::from(
             "Bad Key type or unsupported, see generic key option, e.g. key1234",
         )),
     }
@@ -274,11 +275,11 @@ fn parse_char_data(value: &str) -> Result<String, ParseError> {
     let mut lex = Lexer::new(value);
     let ch_data = lex
         .next_token()?
-        .ok_or(ParseError::Message("expected character data"))?;
+        .ok_or_else(|| ParseError::from("expected character data"))?;
 
     match ch_data {
         Token::CharData(data) => Ok(data),
-        _ => Err(ParseError::Message("expected character data")),
+        _ => Err(ParseError::from("expected character data")),
     }
 }
 
@@ -302,7 +303,7 @@ fn parse_char_data(value: &str) -> Result<String, ParseError> {
 ///
 /// Currently this does not validate that the mandatory section matches the other keys
 fn parse_mandatory(value: Option<&str>) -> Result<SvcParamValue, ParseError> {
-    let value = value.ok_or(ParseError::Message("expected at least one Mandatory field"))?;
+    let value = value.ok_or_else(|| ParseError::from("expected at least one Mandatory field"))?;
 
     let mandatories = parse_list::<SvcParamKey>(value)?;
     Ok(SvcParamValue::Mandatory(Mandatory(mandatories)))
@@ -322,9 +323,9 @@ fn parse_mandatory(value: Option<&str>) -> Result<SvcParamValue, ParseError> {
 ///
 /// This does not currently check to see if the ALPN code is legitimate
 fn parse_alpn(value: Option<&str>) -> Result<SvcParamValue, ParseError> {
-    let value = value.ok_or(ParseError::Message("expected at least one ALPN code"))?;
+    let value = value.ok_or_else(|| ParseError::from("expected at least one ALPN code"))?;
 
-    let alpns = parse_list::<String>(value).expect("infallible");
+    let alpns = parse_list::<String>(value)?;
     Ok(SvcParamValue::Alpn(Alpn(alpns)))
 }
 
@@ -338,7 +339,7 @@ fn parse_alpn(value: Option<&str>) -> Result<SvcParamValue, ParseError> {
 /// ```
 fn parse_no_default_alpn(value: Option<&str>) -> Result<SvcParamValue, ParseError> {
     if value.is_some() {
-        return Err(ParseError::Message("no value expected for NoDefaultAlpn"));
+        return Err(ParseError::from("no value expected for NoDefaultAlpn"));
     }
 
     Ok(SvcParamValue::NoDefaultAlpn)
@@ -353,7 +354,7 @@ fn parse_no_default_alpn(value: Option<&str>) -> Result<SvcParamValue, ParseErro
 ///   SvcParam MUST NOT contain escape sequences.
 /// ```
 fn parse_port(value: Option<&str>) -> Result<SvcParamValue, ParseError> {
-    let value = value.ok_or(ParseError::Message("a port number for the port option"))?;
+    let value = value.ok_or_else(|| ParseError::from("a port number for the port option"))?;
 
     let value = parse_char_data(value)?;
     let port = u16::from_str(&value)?;
@@ -369,7 +370,7 @@ fn parse_port(value: Option<&str>) -> Result<SvcParamValue, ParseError> {
 ///   this SvcParamValue MUST NOT contain escape sequences.
 /// ```
 fn parse_ipv4_hint(value: Option<&str>) -> Result<SvcParamValue, ParseError> {
-    let value = value.ok_or(ParseError::Message("expected at least one ipv4 hint"))?;
+    let value = value.ok_or_else(|| ParseError::from("expected at least one ipv4 hint"))?;
 
     let hints = parse_list::<A>(value)?;
     Ok(SvcParamValue::Ipv4Hint(IpHint(hints)))
@@ -384,7 +385,7 @@ fn parse_ipv4_hint(value: Option<&str>) -> Result<SvcParamValue, ParseError> {
 ///   this SvcParamValue MUST NOT contain escape sequences.
 /// ```
 fn parse_ipv6_hint(value: Option<&str>) -> Result<SvcParamValue, ParseError> {
-    let value = value.ok_or(ParseError::Message("expected at least one ipv6 hint"))?;
+    let value = value.ok_or_else(|| ParseError::from("expected at least one ipv6 hint"))?;
 
     let hints = parse_list::<AAAA>(value)?;
     Ok(SvcParamValue::Ipv6Hint(IpHint(hints)))
@@ -401,9 +402,8 @@ fn parse_ipv6_hint(value: Option<&str>) -> Result<SvcParamValue, ParseError> {
 ///  contain escape sequences.
 /// ```
 fn parse_ech_config(value: Option<&str>) -> Result<SvcParamValue, ParseError> {
-    let value = value.ok_or(ParseError::Message(
-        "expected a base64 encoded string for EchConfig",
-    ))?;
+    let value =
+        value.ok_or_else(|| ParseError::from("expected a base64 encoded string for EchConfig"))?;
 
     let value = parse_char_data(value)?;
     let ech_config_bytes = data_encoding::BASE64.decode(value.as_bytes())?;
@@ -639,7 +639,7 @@ impl FromStr for SvcParamKey {
         /// keys are in the format of key#, e.g. key12344, with a max value of u16
         fn parse_unknown_key(key: &str) -> Result<SvcParamKey, ProtoError> {
             let key_value = key.strip_prefix("key").ok_or_else(|| {
-                ProtoError::Msg(format!("bad formatted key ({key}), expected key1234"))
+                ProtoError::from(format!("bad formatted key ({key}), expected key1234"))
             })?;
 
             Ok(SvcParamKey::Key(u16::from_str(key_value)?))
@@ -814,6 +814,10 @@ impl SvcParamValue {
                 Self::Unknown(Unknown::read(&mut decoder)?)
             }
         };
+
+        if !decoder.is_empty() {
+            return Err(DecodeError::ExtraData);
+        }
 
         Ok(value)
     }
@@ -1179,8 +1183,7 @@ impl<'r> BinDecodable<'r> for EchConfigList {
     /// Base 64 is used here to simplify integration with TLS server software.
     /// To enable simpler parsing, this SvcParam MUST NOT contain escape sequences.
     fn read(decoder: &mut BinDecoder<'r>) -> Result<Self, DecodeError> {
-        let data =
-            decoder.read_vec(decoder.len())?.unverified(/*up to consumer to validate this data*/);
+        let data = decoder.read_vec_to_end().unverified(/*up to consumer to validate this data*/);
 
         Ok(Self(data))
     }
@@ -1353,10 +1356,9 @@ impl<'r> BinDecodable<'r> for Unknown {
     fn read(decoder: &mut BinDecoder<'r>) -> Result<Self, DecodeError> {
         // The passed slice is already length delimited, and we cannot
         // assume it's a collection of anything.
-        let len = decoder.len();
 
-        let data = decoder.read_vec(len)?;
-        let unknowns = data.unverified(/*any data is valid here*/).to_vec();
+        let data = decoder.read_vec_to_end();
+        let unknowns = data.unverified(/*any data is valid here*/);
 
         Ok(Self(unknowns))
     }
@@ -1423,27 +1425,14 @@ impl RecordDataDecodable<'_> for SVCB {
     ///   If any RRs are malformed, the client MUST reject the entire RRSet and
     ///   fall back to non-SVCB connection establishment.
     /// ```
-    fn read_data(
-        decoder: &mut BinDecoder<'_>,
-        rdata_length: Restrict<u16>,
-    ) -> Result<Self, DecodeError> {
-        let start_index = decoder.index();
-
+    fn read_data(decoder: &mut BinDecoder<'_>) -> Result<Self, DecodeError> {
         let svc_priority = decoder.read_u16()?.unverified(/*any u16 is valid*/);
         let target_name = Name::read(decoder)?;
 
-        let mut remainder_len = rdata_length
-            .map(|len| len as usize)
-            .checked_sub(decoder.index() - start_index)
-            .map_err(|len| DecodeError::IncorrectRDataLengthRead {
-                read: decoder.index() - start_index,
-                len,
-            })?
-            .unverified(); // valid len
         let mut svc_params: Vec<(SvcParamKey, SvcParamValue)> = Vec::new();
 
         // must have at least 4 bytes left for the key and the length
-        while remainder_len >= 4 {
+        while decoder.len() >= 4 {
             // a 2 octet field containing the SvcParamKey as an integer in
             //      network byte order.  (See Section 14.3.2 for the defined values.)
             let key = SvcParamKey::read(decoder)?;
@@ -1460,14 +1449,6 @@ impl RecordDataDecodable<'_> for SVCB {
             }
 
             svc_params.push((key, value));
-            remainder_len = rdata_length
-                .map(|len| len as usize)
-                .checked_sub(decoder.index() - start_index)
-                .map_err(|len| DecodeError::IncorrectRDataLengthRead {
-                    read: decoder.index() - start_index,
-                    len,
-                })?
-                .unverified(); // valid len
         }
 
         Ok(Self {
@@ -1567,8 +1548,7 @@ mod tests {
         let bytes = encoder.into_bytes();
 
         let mut decoder = BinDecoder::new(bytes);
-        let read_rdata = SVCB::read_data(&mut decoder, Restrict::new(bytes.len() as u16))
-            .expect("failed to read back");
+        let read_rdata = SVCB::read_data(&mut decoder).expect("failed to read back");
         assert_eq!(rdata, read_rdata);
     }
 
@@ -1663,11 +1643,7 @@ mod tests {
         svcb.emit(&mut encoder).unwrap();
 
         let mut decoder = BinDecoder::new(&buf);
-        let decoded = SVCB::read_data(
-            &mut decoder,
-            Restrict::new(u16::try_from(buf.len()).unwrap()),
-        )
-        .unwrap();
+        let decoded = SVCB::read_data(&mut decoder).unwrap();
 
         assert_eq!(svcb, decoded);
     }
@@ -1762,6 +1738,18 @@ mod tests {
             assert_eq!(svcb.svc_priority, 1);
             assert_eq!(svcb.target_name, Name::root());
         }
+    }
+
+    #[test]
+    fn invalid_alpn_token() {
+        let _ = RData::try_from_str(RecordType::SVCB, "1 . alpn=\"h")
+            .expect_err("invalid alpn token should fail");
+    }
+
+    #[test]
+    fn single_quote_value() {
+        let _ = RData::try_from_str(RecordType::SVCB, "1 . alpn=\"")
+            .expect_err("single quoted value should fail");
     }
 
     /// Test with RFC 9460 Appendix D test vectors
@@ -1926,6 +1914,13 @@ mod tests {
                 }
             };
         }
+    }
+
+    #[test]
+    fn test_svcparamvalue_extra_data_strict() {
+        let data = [0x00, 0x50, 0x00];
+        let mut decoder = BinDecoder::new(&data);
+        SvcParamValue::read(SvcParamKey::Port, &mut decoder).unwrap_err();
     }
 
     const CF_SVCB_RECORD: &str = "crypto.cloudflare.com. 1664 IN SVCB 1 . alpn=\"http/1.1,h2\" ipv4hint=162.159.137.85,162.159.138.85 ech=AEX+DQBBtgAgACBMmGJQR02doup+5VPMjYpe5HQQ/bpntFCxDa8LT2PLAgAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA= ipv6hint=2606:4700:7::a29f:8955,2606:4700:7::a29f:8a5";

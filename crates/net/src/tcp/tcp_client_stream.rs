@@ -166,7 +166,7 @@ mod tests {
             .run_until(async move {
                 subscribe();
                 tcp_client_stream_test(
-                    IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)),
+                    IpAddr::V6(Ipv6Addr::LOCALHOST),
                     TokioRuntimeProvider::new(),
                 )
                 .await;

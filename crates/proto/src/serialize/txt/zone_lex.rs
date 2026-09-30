@@ -36,10 +36,7 @@ impl<'a> Lexer<'a> {
         let mut char_data_vec: Option<Vec<String>> = None;
         let mut char_data: Option<String> = None;
 
-        for i in 0..4_096 {
-            // max chars in a single lex, helps with issues in the lexer...
-            assert!(i < 4095); // keeps the bounds of the loop defined (nothing lasts forever)
-
+        loop {
             // This is to get around mutability rules such that we can peek at the iter without moving next...
             let ch: Option<char> = self.peek();
 
@@ -258,8 +255,6 @@ impl<'a> Lexer<'a> {
                 }
             }
         }
-
-        unreachable!("The above match statement should have found a terminal state");
     }
 
     fn push_to_str(collect: &mut Option<String>, ch: char) -> LexerResult<()> {
@@ -378,10 +373,9 @@ mod lex_test {
 
     use super::*;
 
-    #[allow(clippy::uninlined_format_args)]
     fn next_token(lexer: &mut Lexer<'_>) -> Option<Token> {
         let result = lexer.next_token();
-        assert!(result.is_ok(), "{:?}", result);
+        assert!(result.is_ok(), "{result:?}");
         result.unwrap()
     }
 
@@ -602,7 +596,6 @@ mod lex_test {
     }
 
     #[test]
-    #[allow(clippy::cognitive_complexity)]
     fn soa() {
         let mut lexer = Lexer::new(
             "@   IN  SOA     VENERA      Action\\.domains (

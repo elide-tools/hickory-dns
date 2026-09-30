@@ -380,9 +380,13 @@ impl Container {
     pub fn wait(&self, implementation: &Implementation, role: Role) -> Result<(), Error> {
         let start = Instant::now();
         let timeout = Duration::from_secs(10);
+        let mut last_logs = String::new();
         loop {
             if start.elapsed() >= timeout {
-                return Err("unable to start name server: timeout expired".into());
+                return Err(format!(
+                    "unable to start name server: timeout expired\n--- captured logs ---\n{last_logs}"
+                )
+                .into());
             }
 
             let Ok(logs) = self.stdout(&[
@@ -392,6 +396,7 @@ impl Container {
             ]) else {
                 continue;
             };
+            last_logs = logs;
 
             let match_str = match implementation {
                 Implementation::EdeDotCom if role == Role::Resolver => {
@@ -401,15 +406,12 @@ impl Container {
                 Implementation::Hickory { .. } => "server starting up, awaiting connections...",
                 Implementation::Pdns if role == Role::Resolver => "Enabled multiplexer",
                 Implementation::Pdns => panic!("Pdns unsupported as name server"),
-                Implementation::TestServer { .. } if role == Role::Resolver => {
-                    panic!("TestServer unsupported as resolver")
-                }
                 Implementation::TestServer { .. } => "TEST SERVER STARTED",
                 Implementation::Unbound if role == Role::Resolver => "start of service",
                 Implementation::Unbound => "nsd started",
             };
 
-            if logs.contains(match_str) {
+            if last_logs.contains(match_str) {
                 break;
             }
             sleep(Duration::from_millis(500));

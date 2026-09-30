@@ -10,7 +10,9 @@ use std::{
 use test_support::{MockNetworkHandler, MockProvider, MockRecord, MockResponseSection, subscribe};
 use tokio::time as TokioTime;
 
-use super::{Recursor, RecursorError, RecursorMode, RecursorOptions, is_subzone};
+use super::{
+    Recursor, RecursorError, RecursorMode, RecursorOptions, handle::RequestLimits, is_subzone,
+};
 use crate::{
     cache::TtlConfig,
     config::ResolverOpts,
@@ -19,6 +21,7 @@ use crate::{
         op::{Message, Query, ResponseCode},
         rr::{Name, Record, RecordType},
     },
+    recursor::QNameMinimization,
 };
 
 #[tokio::test(flavor = "current_thread")]
@@ -481,6 +484,97 @@ async fn ns_pool_zone_name_test() -> Result<(), NetError> {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn ns_pool_zone_name_nxdomain_at_ent() -> Result<(), NetError> {
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+
+            let query_name = Name::from_ascii("host.ent.hickory-dns.testing.")?;
+            let ent_name = Name::from_ascii("ent.hickory-dns.testing.")?;
+
+            let tld_zone = Name::from_ascii("testing.")?;
+            let tld_ns = Name::from_ascii("testing.testing.")?;
+            let leaf_zone = Name::from_ascii("hickory-dns.testing.")?;
+            let leaf_ns = Name::from_ascii("ns.hickory-dns.testing.")?;
+
+            let responses = vec![
+                MockRecord::ns(ROOT_IP, &tld_zone, &tld_ns),
+                MockRecord::a(ROOT_IP, &tld_ns, TLD_IP)
+                    .with_query_name(&tld_zone)
+                    .with_query_type(RecordType::NS)
+                    .with_section(MockResponseSection::Additional),
+                MockRecord::ns(TLD_IP, &leaf_zone, &leaf_ns),
+                MockRecord::a(TLD_IP, &leaf_ns, LEAF_IP)
+                    .with_query_name(&leaf_zone)
+                    .with_query_type(RecordType::NS)
+                    .with_section(MockResponseSection::Additional),
+                MockRecord::soa(LEAF_IP, &leaf_zone, &leaf_ns, &leaf_ns)
+                    .with_query_name(&ent_name)
+                    .with_query_type(RecordType::NS)
+                    .with_section(MockResponseSection::Authority),
+                MockRecord::soa(LEAF_IP, &leaf_zone, &leaf_ns, &leaf_ns)
+                    .with_query_name(&query_name)
+                    .with_query_type(RecordType::NS)
+                    .with_section(MockResponseSection::Authority),
+                MockRecord::a(LEAF_IP, &query_name, LEAF_IP),
+            ];
+
+            let nxdomain_at_ent = Box::new(move |_, _, message: &mut Message| {
+                if let Some(query) = message.queries.first() {
+                    if query.name == ent_name && query.query_type == RecordType::NS {
+                        message.metadata.response_code = ResponseCode::NXDomain;
+                        message.answers.clear();
+                    }
+                }
+            });
+
+            let recursor_no_cache = Recursor::with_options(
+                &[ROOT_IP],
+                RecursorOptions {
+                    deny_server: Vec::new(),
+                    ns_cache_size: 1,
+                    qname_minimization: QNameMinimization::Relaxed,
+                    ..RecursorOptions::default()
+                },
+                MockProvider::new(
+                    MockNetworkHandler::new(responses.clone())
+                        .with_mutation(nxdomain_at_ent.clone()),
+                ),
+            )?;
+
+            let recursor_cache = Recursor::with_options(
+                &[ROOT_IP],
+                RecursorOptions {
+                    deny_server: Vec::new(),
+                    ns_cache_size: 1024,
+                    qname_minimization: QNameMinimization::Relaxed,
+                    ..RecursorOptions::default()
+                },
+                MockProvider::new(
+                    MockNetworkHandler::new(responses.clone()).with_mutation(nxdomain_at_ent),
+                ),
+            )?;
+
+            for recursor in [recursor_no_cache, recursor_cache] {
+                assert_eq!(
+                    get_zone_name(&recursor, &query_name).await?,
+                    Some(leaf_zone.clone())
+                );
+
+                // Sanity check - IPs are correct
+                assert!(validate_response(
+                    ttl_lookup(&recursor, &query_name).await?,
+                    &query_name,
+                    LEAF_IP
+                ));
+            }
+
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn not_fully_qualified_domain_name_in_query() -> Result<(), NetError> {
     tokio::task::LocalSet::new()
         .run_until(async move {
@@ -578,6 +672,88 @@ async fn cache_negative_responses() -> Result<(), NetError> {
         .await
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn nxdomain_with_ns_records_short_circuits() -> Result<(), NetError> {
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+
+            let no_exist_name = Name::from_ascii("www.doesnotexist.hickory-dns.testing.")?;
+            let no_exist_cut = Name::from_ascii("doesnotexist.hickory-dns.testing.")?;
+
+            let tld_zone = Name::from_ascii("testing.")?;
+            let tld_ns = Name::from_ascii("testing.testing.")?;
+            let leaf_zone = Name::from_ascii("hickory-dns.testing.")?;
+            let leaf_ns = Name::from_ascii("ns.hickory-dns.testing.")?;
+            let bogus_ns = Name::from_ascii("ns.doesnotexist.hickory-dns.testing.")?;
+
+            let responses = vec![
+                MockRecord::ns(ROOT_IP, &tld_zone, &tld_ns),
+                MockRecord::a(ROOT_IP, &tld_ns, TLD_IP)
+                    .with_query_name(&tld_zone)
+                    .with_query_type(RecordType::NS)
+                    .with_section(MockResponseSection::Additional),
+                MockRecord::ns(TLD_IP, &leaf_zone, &leaf_ns),
+                MockRecord::a(TLD_IP, &leaf_ns, LEAF_IP)
+                    .with_query_name(&leaf_zone)
+                    .with_query_type(RecordType::NS)
+                    .with_section(MockResponseSection::Additional),
+                // The zone cut probe gets an NXDOMAIN whose authority section carries NS records
+                // alongside the SOA.
+                MockRecord::soa(LEAF_IP, &leaf_ns, &leaf_zone, &leaf_ns)
+                    .with_query_name(&no_exist_cut)
+                    .with_query_type(RecordType::NS)
+                    .with_ttl(3600),
+                MockRecord::ns(LEAF_IP, &leaf_zone, &bogus_ns)
+                    .with_query_name(&no_exist_cut)
+                    .with_query_type(RecordType::NS)
+                    .with_section(MockResponseSection::Authority),
+            ];
+
+            let cut = no_exist_cut.clone();
+            let handler = MockNetworkHandler::new(responses).with_mutation(Box::new(
+                move |_destination: IpAddr, _protocol: Protocol, message: &mut Message| {
+                    if message.queries[0].name == cut {
+                        message.metadata.response_code = ResponseCode::NXDomain;
+                    }
+                },
+            ));
+
+            let provider = MockProvider::new(handler);
+            let recursor = Recursor::with_options(
+                &[ROOT_IP],
+                RecursorOptions {
+                    deny_server: Vec::new(), // We use addresses in the default deny filters.
+                    ..RecursorOptions::default()
+                },
+                provider.clone(),
+            )?;
+
+            let error = recursor
+                .resolve(
+                    Query::new(no_exist_name.clone(), RecordType::A),
+                    Instant::now(),
+                    false,
+                )
+                .await
+                .unwrap_err();
+            assert!(error.is_nx_domain());
+
+            // Per RFC 8020 nothing below the NXDOMAIN name exists, so no further probe is made.
+            assert_eq!(
+                provider
+                    .queries(&LEAF_IP)
+                    .iter()
+                    .filter(|x| x.name == no_exist_name)
+                    .count(),
+                0,
+            );
+
+            Ok(())
+        })
+        .await
+}
+
 #[test]
 fn is_subzone_test() {
     use core::str::FromStr;
@@ -623,7 +799,7 @@ async fn get_zone_name(
     match recursor.mode {
         RecursorMode::NonValidating { ref handle } => {
             let ns_pool = handle
-                .ns_pool_for_name(query.clone(), Instant::now(), 0)
+                .ns_pool_for_name(query.clone(), Instant::now(), 0, &RequestLimits::new())
                 .await?
                 .1;
             Ok(ns_pool.zone().cloned())
@@ -767,6 +943,185 @@ async fn ttl_lookup(
 fn validate_response(response: Message, name: &Name, ip: IpAddr) -> bool {
     response.response_code == ResponseCode::NoError
         && response.answers == [Record::from_rdata(name.clone(), 0, ip.into())]
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn self_referential_cname_returns_servfail() -> Result<(), NetError> {
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+
+            let tld_zone = Name::from_ascii("testing.")?;
+            let tld_ns = Name::from_ascii("ns.testing.")?;
+
+            // `loop.testing.` aliases directly to itself.
+            let direct = Name::from_ascii("loop.testing.")?;
+            // `alias.testing.` aliases to `target.testing.`, which then aliases to itself.
+            let alias = Name::from_ascii("alias.testing.")?;
+            let target = Name::from_ascii("target.testing.")?;
+
+            let mut responses = vec![
+                MockRecord::ns(ROOT_IP, &tld_zone, &tld_ns),
+                MockRecord::a(ROOT_IP, &tld_ns, TLD_IP)
+                    .with_query_name(&tld_zone)
+                    .with_query_type(RecordType::NS)
+                    .with_section(MockResponseSection::Additional),
+                MockRecord::cname(TLD_IP, &direct, &direct),
+                MockRecord::cname(TLD_IP, &alias, &target),
+                MockRecord::cname(TLD_IP, &target, &target),
+            ];
+
+            // The QNAME minimization probes for each name are answered with a no-data SOA, so the
+            // zone cut stays at `testing.`.
+            for name in [&direct, &alias, &target] {
+                responses.push(
+                    MockRecord::soa(TLD_IP, &tld_zone, &tld_ns, &tld_ns)
+                        .with_query_name(name)
+                        .with_query_type(RecordType::NS)
+                        .with_ttl(3600),
+                );
+            }
+
+            let provider = MockProvider::new(MockNetworkHandler::new(responses));
+            let recursor = Recursor::with_options(
+                &[ROOT_IP],
+                RecursorOptions {
+                    deny_server: Vec::new(),
+                    ..RecursorOptions::default()
+                },
+                provider.clone(),
+            )?;
+
+            for name in [&direct, &alias, &target] {
+                // The CNAME chain never reaches an A record, so the name is unresolvable and the
+                // recursor must not report success.
+                let result = recursor
+                    .resolve(
+                        Query::new(name.clone(), RecordType::A),
+                        Instant::now(),
+                        false,
+                    )
+                    .await;
+
+                let error = match result {
+                    Ok(response) => panic!(
+                        "expected an error for {name}, got {} with answers {:?}",
+                        response.response_code, response.answers
+                    ),
+                    Err(error) => error,
+                };
+
+                // The failure must be the loop detection itself, not some other error (the mock
+                // answers unknown queries with SERVFAIL, which would also be a non-negative error).
+                // A loop error is neither NXDOMAIN nor NODATA, so the server renders it as SERVFAIL.
+                assert!(
+                    matches!(&error, RecursorError::Message(m) if m.contains("loop")),
+                    "expected CNAME loop error for {name}, got {error}"
+                );
+            }
+
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cross_zone_cname_loop_returns_servfail() -> Result<(), NetError> {
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+
+            let tld_zone = Name::from_ascii("testing.")?;
+            let tld_ns = Name::from_ascii("ns.testing.")?;
+
+            // Two zones on separate name servers, each aliasing into the other:
+            //   a.zone1.testing. -> b.zone2.testing. -> a.zone1.testing.
+            // The loop is invisible within any single response and only closes across queries.
+            let zone1 = Name::from_ascii("zone1.testing.")?;
+            let zone1_ns = Name::from_ascii("ns.zone1.testing.")?;
+            let zone2 = Name::from_ascii("zone2.testing.")?;
+            let zone2_ns = Name::from_ascii("ns.zone2.testing.")?;
+            let a = Name::from_ascii("a.zone1.testing.")?;
+            let b = Name::from_ascii("b.zone2.testing.")?;
+
+            let responses = vec![
+                MockRecord::ns(ROOT_IP, &tld_zone, &tld_ns),
+                MockRecord::a(ROOT_IP, &tld_ns, TLD_IP)
+                    .with_query_name(&tld_zone)
+                    .with_query_type(RecordType::NS)
+                    .with_section(MockResponseSection::Additional),
+                MockRecord::ns(TLD_IP, &zone1, &zone1_ns),
+                MockRecord::a(TLD_IP, &zone1_ns, LEAF_IP)
+                    .with_query_name(&zone1)
+                    .with_query_type(RecordType::NS)
+                    .with_section(MockResponseSection::Additional),
+                MockRecord::ns(TLD_IP, &zone2, &zone2_ns),
+                MockRecord::a(TLD_IP, &zone2_ns, DELEGATED_LEAF_IP)
+                    .with_query_name(&zone2)
+                    .with_query_type(RecordType::NS)
+                    .with_section(MockResponseSection::Additional),
+                MockRecord::cname(LEAF_IP, &a, &b),
+                MockRecord::soa(LEAF_IP, &zone1, &zone1_ns, &zone1_ns)
+                    .with_query_name(&a)
+                    .with_query_type(RecordType::NS)
+                    .with_ttl(3600),
+                MockRecord::cname(DELEGATED_LEAF_IP, &b, &a),
+                MockRecord::soa(DELEGATED_LEAF_IP, &zone2, &zone2_ns, &zone2_ns)
+                    .with_query_name(&b)
+                    .with_query_type(RecordType::NS)
+                    .with_ttl(3600),
+            ];
+
+            let provider = MockProvider::new(MockNetworkHandler::new(responses));
+            let recursor = Recursor::with_options(
+                &[ROOT_IP],
+                RecursorOptions {
+                    deny_server: Vec::new(),
+                    // Disable the response cache so that an undetected loop is visible as repeated
+                    // upstream queries rather than being absorbed by cache hits.
+                    response_cache_size: 0,
+                    ..RecursorOptions::default()
+                },
+                provider.clone(),
+            )?;
+
+            let result = recursor
+                .resolve(Query::new(a.clone(), RecordType::A), Instant::now(), false)
+                .await;
+
+            let error = match result {
+                Ok(response) => panic!(
+                    "expected an error for {a}, got {} with answers {:?}",
+                    response.response_code, response.answers
+                ),
+                Err(error) => error,
+            };
+            assert!(
+                !error.is_nx_domain(),
+                "expected servfail for {a}, got {error}"
+            );
+            assert!(
+                !error.is_no_records_found(),
+                "expected servfail for {a}, got {error}"
+            );
+
+            // The loop must be detected on its first repeat, so each name server is asked for its
+            // record exactly once rather than until the recursion limit is hit.
+            for (ns, name) in [(LEAF_IP, &a), (DELEGATED_LEAF_IP, &b)] {
+                assert_eq!(
+                    provider
+                        .queries(&ns)
+                        .iter()
+                        .filter(|q| q.name == *name && q.query_type == RecordType::A)
+                        .count(),
+                    1,
+                    "expected exactly one A query for {name}",
+                );
+            }
+
+            Ok(())
+        })
+        .await
 }
 
 fn test_fixture() -> Result<(MockProvider, RecursorOptions), NetError> {
@@ -928,10 +1283,10 @@ mod metrics {
 
         #[cfg(feature = "__dnssec")]
         {
-            assert_counter_eq(&map, OUTGOING_QUERIES_TOTAL, vec![], 4);
-            assert_counter_eq(&map, CACHE_HIT_TOTAL, vec![], 5);
-            assert_counter_eq(&map, CACHE_MISS_TOTAL, vec![], 2);
-            assert_histogram_sample_count_eq(&map, CACHE_HIT_DURATION, vec![], 3, Unit::Seconds);
+            assert_counter_eq(&map, OUTGOING_QUERIES_TOTAL, vec![], 6);
+            assert_counter_eq(&map, CACHE_HIT_TOTAL, vec![], 7);
+            assert_counter_eq(&map, CACHE_MISS_TOTAL, vec![], 4);
+            assert_histogram_sample_count_eq(&map, CACHE_HIT_DURATION, vec![], 5, Unit::Seconds);
             assert_histogram_sample_count_eq(&map, CACHE_MISS_DURATION, vec![], 1, Unit::Seconds);
 
             // When validating DNSSEC, we should also see DNSSEC-specific metrics.
@@ -1033,6 +1388,267 @@ enabled = {}
         );
     }
 }
+
+/// Regression test: when all glueless NS hostname lookups fail (e.g. transient
+/// network issue), the resolver must not cache the resulting empty NameServerPool.
+/// Previously, the empty pool was cached for the full NS TTL (up to 24 hours),
+/// causing SERVFAIL for every subsequent query under that zone.
+/// See: RFC 9520 section 3 — resolution failures must not be cached > 5 minutes.
+#[tokio::test(flavor = "current_thread")]
+async fn empty_ns_pool_not_cached_on_glueless_failure() -> Result<(), NetError> {
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+
+            let query_name = Name::from_ascii("host.hickory-dns.testing.")?;
+
+            let tld_zone = Name::from_ascii("testing.")?;
+            let tld_ns = Name::from_ascii("testing.testing.")?;
+            let leaf_zone = Name::from_ascii("hickory-dns.testing.")?;
+            // Glueless: NS hostname is in a different zone (otherdomain.testing.)
+            let off_domain_zone = Name::from_ascii("otherdomain.testing.")?;
+            let off_domain_ns = Name::from_ascii("ns.otherdomain.testing.")?;
+            let off_domain_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 5, 1));
+
+            let responses = vec![
+                // Root -> TLD delegation (with glue)
+                MockRecord::ns(ROOT_IP, &tld_zone, &tld_ns),
+                MockRecord::a(ROOT_IP, &tld_ns, TLD_IP)
+                    .with_query_name(&tld_zone)
+                    .with_query_type(RecordType::NS)
+                    .with_section(MockResponseSection::Additional),
+                // TLD -> leaf zone delegation, glueless NS in otherdomain.testing.
+                MockRecord::ns(TLD_IP, &leaf_zone, &off_domain_ns),
+                // TLD -> otherdomain.testing. delegation (with glue)
+                MockRecord::ns(TLD_IP, &off_domain_zone, &off_domain_ns),
+                MockRecord::a(TLD_IP, &off_domain_ns, off_domain_ip)
+                    .with_query_name(&off_domain_zone)
+                    .with_query_type(RecordType::NS)
+                    .with_section(MockResponseSection::Additional),
+                // otherdomain.testing. SOA for NS query that has no zone cut
+                MockRecord::soa(
+                    off_domain_ip,
+                    &off_domain_ns,
+                    &off_domain_zone,
+                    &off_domain_ns,
+                )
+                .with_query_name(&off_domain_ns)
+                .with_query_type(RecordType::NS),
+                // otherdomain.testing. authoritative: ns.otherdomain.testing. A record
+                MockRecord::a(off_domain_ip, &off_domain_ns, LEAF_IP),
+                // Leaf zone authoritative answer
+                MockRecord::a(LEAF_IP, &query_name, LEAF_IP),
+            ];
+
+            // Use a counter to make the first A lookup for ns.otherdomain.testing. fail
+            let counter = Arc::new(AtomicU8::new(0));
+            let off_domain_ns_clone = off_domain_ns.clone();
+
+            let handler = MockNetworkHandler::new(responses).with_mutation(Box::new(
+                move |destination: IpAddr, _protocol: Protocol, msg: &mut Message| {
+                    if destination == off_domain_ip
+                        && msg.queries[0].name == off_domain_ns_clone
+                        && msg.queries[0].query_type == RecordType::A
+                    {
+                        let count = counter.fetch_add(1, Ordering::Relaxed);
+                        if count == 0 {
+                            // First attempt: simulate transient failure
+                            msg.answers.clear();
+                            msg.metadata.response_code = ResponseCode::ServFail;
+                        }
+                        // Second+ attempts: return the real response
+                    }
+                },
+            ));
+
+            let provider = MockProvider::new(handler);
+            let recursor = Recursor::with_options(
+                &[ROOT_IP],
+                RecursorOptions {
+                    deny_server: Vec::new(),
+                    ..RecursorOptions::default()
+                },
+                provider,
+            )?;
+
+            let now = Instant::now();
+
+            // First query: glueless NS hostname lookup fails -> should error
+            let result = recursor
+                .resolve(Query::new(query_name.clone(), RecordType::A), now, false)
+                .await;
+            assert!(
+                result.is_err(),
+                "first query should fail due to NS hostname lookup failure"
+            );
+
+            // Second query: NS hostname lookup now succeeds -> should succeed.
+            // This verifies that the empty pool was NOT cached from the first failure.
+            // Advance past the RFC 9520 failure cache TTL so the cached SERVFAIL expires.
+            let result = recursor
+                .resolve(
+                    Query::new(query_name.clone(), RecordType::A),
+                    now + Duration::from_secs(2),
+                    false,
+                )
+                .await;
+            assert!(
+                result.is_ok(),
+                "second query should succeed because empty pool was not cached: {result:?}"
+            );
+
+            Ok(())
+        })
+        .await
+}
+
+fn chain_delegation() -> Result<Vec<MockRecord>, NetError> {
+    let tld_zone = Name::from_ascii("testing.")?;
+    let tld_ns = Name::from_ascii("testing.testing.")?;
+    let leaf_zone = Name::from_ascii("hickory-dns.testing.")?;
+    let leaf_ns = Name::from_ascii("ns.hickory-dns.testing.")?;
+
+    Ok(vec![
+        MockRecord::ns(ROOT_IP, &tld_zone, &tld_ns),
+        MockRecord::a(ROOT_IP, &tld_ns, TLD_IP)
+            .with_query_name(&tld_zone)
+            .with_query_type(RecordType::NS)
+            .with_section(MockResponseSection::Additional),
+        MockRecord::ns(TLD_IP, &leaf_zone, &leaf_ns),
+        MockRecord::a(TLD_IP, &leaf_ns, LEAF_IP)
+            .with_query_name(&leaf_zone)
+            .with_query_type(RecordType::NS)
+            .with_section(MockResponseSection::Additional),
+    ])
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cname_chain_answer_order() -> Result<(), NetError> {
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+
+            let alias = Name::from_ascii("alias.hickory-dns.testing.")?;
+            let intermediate = Name::from_ascii("intermediate.hickory-dns.testing.")?;
+            let canonical = Name::from_ascii("canonical.hickory-dns.testing.")?;
+
+            let delegation = chain_delegation()?;
+
+            let alias_cname =
+                MockRecord::cname(LEAF_IP, &alias, &intermediate).with_query_name(&alias);
+            let intermediate_cname =
+                MockRecord::cname(LEAF_IP, &intermediate, &canonical).with_query_name(&alias);
+            let canonical_a = MockRecord::a(LEAF_IP, &canonical, LEAF_IP).with_query_name(&alias);
+
+            // The authoritative server returns the whole chain in all three cases: the address record
+            // ahead of the aliases that lead to it, the aliases themselves reversed, and already
+            // unrolled.
+            let answer_orders = [
+                vec![
+                    canonical_a.clone(),
+                    alias_cname.clone(),
+                    intermediate_cname.clone(),
+                ],
+                vec![
+                    intermediate_cname.clone(),
+                    alias_cname.clone(),
+                    canonical_a.clone(),
+                ],
+                vec![alias_cname, intermediate_cname, canonical_a],
+            ];
+
+            for answers in answer_orders {
+                let mut responses = delegation.clone();
+                responses.extend(answers);
+
+                let recursor = Recursor::with_options(
+                    &[ROOT_IP],
+                    RecursorOptions {
+                        deny_server: Vec::new(),
+                        ..RecursorOptions::default()
+                    },
+                    MockProvider::new(MockNetworkHandler::new(responses)),
+                )?;
+
+                let response = recursor
+                    .resolve(
+                        Query::new(alias.clone(), RecordType::A),
+                        Instant::now(),
+                        false,
+                    )
+                    .await?;
+
+                let chain = response
+                    .answers
+                    .iter()
+                    .map(|record| (record.name.clone(), record.record_type()))
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    chain,
+                    vec![
+                        (alias.clone(), RecordType::CNAME),
+                        (intermediate.clone(), RecordType::CNAME),
+                        (canonical.clone(), RecordType::A),
+                    ]
+                );
+            }
+
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cname_chain_answer_order_for_cname_query() -> Result<(), NetError> {
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+
+            let alias = Name::from_ascii("alias.hickory-dns.testing.")?;
+            let intermediate = Name::from_ascii("intermediate.hickory-dns.testing.")?;
+            let canonical = Name::from_ascii("canonical.hickory-dns.testing.")?;
+
+            // A CNAME query does not resolve the chain, so the upstream order is all there is.
+            let mut responses = chain_delegation()?;
+            responses.extend([
+                MockRecord::cname(LEAF_IP, &intermediate, &canonical)
+                    .with_query_name(&alias)
+                    .with_query_type(RecordType::CNAME),
+                MockRecord::cname(LEAF_IP, &alias, &intermediate)
+                    .with_query_name(&alias)
+                    .with_query_type(RecordType::CNAME),
+            ]);
+
+            let recursor = Recursor::with_options(
+                &[ROOT_IP],
+                RecursorOptions {
+                    deny_server: Vec::new(),
+                    ..RecursorOptions::default()
+                },
+                MockProvider::new(MockNetworkHandler::new(responses)),
+            )?;
+
+            let response = recursor
+                .resolve(
+                    Query::new(alias.clone(), RecordType::CNAME),
+                    Instant::now(),
+                    false,
+                )
+                .await?;
+
+            let names = response
+                .answers
+                .iter()
+                .map(|record| record.name.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(names, vec![alias, intermediate]);
+
+            Ok(())
+        })
+        .await
+}
+
+mod ghost_domain;
 
 const ROOT_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1));
 const TLD_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 2, 1));

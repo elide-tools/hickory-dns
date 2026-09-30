@@ -7,10 +7,10 @@ use std::{
 };
 
 use dns_test::{
-    Error, FQDN, Network, PEER, Resolver, TrustAnchor,
+    Error, FQDN, Implementation, Network, PEER, Resolver, TrustAnchor,
     client::{Client, DigOutput, DigSettings, DigStatus, ExtendedDnsError},
-    name_server::{Graph, NameServer, Sign},
-    record::{DNSKEY, DNSKEYRData, DS, NSEC, RRSIG, Record, RecordType},
+    name_server::{Graph, NameServer, Running, Sign},
+    record::{A, DNSKEY, DNSKEYRData, DS, NSEC, RRSIG, Record, RecordType},
     zone_file::{Nsec, SignSettings, Signer},
 };
 
@@ -323,6 +323,79 @@ fn bogus_zone_plus_trust_anchor_dnskey() -> Result<(), Error> {
     Ok(())
 }
 
+/// Copy the public key from a root zone DNSKEY record, and put it in another DNSKEY record at a
+/// different name.
+///
+/// This DNSKEY RRset should be rejected as bogus, since it lacks any signatures. This is a
+/// regression test for previous behavior of comparing DNSKEY public keys to trust anchors without
+/// looking at the DNSKEY record's name.
+#[test]
+fn trust_anchor_dnskey_wrong_name() -> Result<(), Error> {
+    let network = Network::new()?;
+
+    let mut root_ns = NameServer::new(&PEER, FQDN::ROOT, &network)?;
+    let mut tld_ns = NameServer::new(&PEER, FQDN::TEST_TLD, &network)?;
+    let mut leaf_ns = NameServer::new(&PEER, FQDN::TEST_DOMAIN, &network)?;
+
+    root_ns.referral_nameserver(&tld_ns);
+    tld_ns.referral_nameserver(&leaf_ns);
+
+    // Fake DS record. This ensures the delegation is treated as a secure delegation.
+    tld_ns.add(DS {
+        zone: FQDN::TEST_DOMAIN,
+        ttl: 86400,
+        key_tag: u16::MAX,
+        algorithm: 8,
+        digest_type: 2,
+        digest: "0".repeat(64),
+    });
+    let tld_ns = tld_ns.sign(SignSettings::default())?;
+    root_ns.add(tld_ns.ds().ksk.clone());
+    let root_ns = root_ns.sign(SignSettings::default())?;
+
+    leaf_ns.add(DNSKEY {
+        zone: FQDN::TEST_DOMAIN,
+        ttl: 86400,
+        rdata: root_ns.key_signing_key().rdata.clone(),
+    });
+    leaf_ns.add(root_ns.a());
+    leaf_ns.add(tld_ns.a());
+
+    let trust_anchor = root_ns.trust_anchor();
+    let root_hint = root_ns.root_hint();
+    let _root_ns = root_ns.start()?;
+    let _tld_ns = tld_ns.start()?;
+    let _leaf_ns = leaf_ns.start()?;
+
+    let mut resolver = Resolver::new(&network, root_hint);
+    if dns_test::SUBJECT.is_unbound() {
+        resolver.extended_dns_errors();
+    }
+    let resolver = resolver.trust_anchor(&trust_anchor).start()?;
+
+    let client = Client::new(&network)?;
+    let settings = *DigSettings::default().recurse().authentic_data();
+
+    let output = client.dig(
+        settings,
+        resolver.ipv4_addr(),
+        RecordType::DNSKEY,
+        &FQDN::TEST_DOMAIN,
+    )?;
+
+    assert_eq!(output.status, DigStatus::SERVFAIL, "{output:?}");
+    assert!(!output.flags.authenticated_data, "{output:?}");
+
+    if dns_test::SUBJECT.is_unbound() {
+        assert!(
+            output.ede.iter().eq(&[ExtendedDnsError::DnssecBogus]),
+            "{output:?}"
+        );
+    }
+
+    Ok(())
+}
+
 #[test]
 fn bogus_zone_plus_ds_covered_dnskey() -> Result<(), Error> {
     let network = Network::new()?;
@@ -483,7 +556,7 @@ AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
         algorithm: 8,
         digest_type: 2,
         key_tag: 0,
-        digest: "0000000000000000000000000000000000000000000000000000000000000000".to_owned(),
+        digest: "0".repeat(64),
     });
 
     let tld_ns = tld_ns.sign(sign_settings.clone())?;
@@ -628,7 +701,7 @@ fn invalid_nsec_wildcard_no_data_test(
     leaf_ns.add(Record::a(wildcard_fqdn.clone(), Ipv4Addr::new(1, 2, 3, 4)));
     // This name ensures the NSEC records matching the wildcard and covering the query are
     // different.
-    leaf_ns.add(Record::a(zero_fqdn.clone(), Ipv4Addr::new(127, 0, 0, 1)));
+    leaf_ns.add(Record::a(zero_fqdn.clone(), Ipv4Addr::LOCALHOST));
 
     let Graph {
         nameservers: _nameservers,
@@ -749,6 +822,357 @@ fn invalid_nsec_wildcard_expanded_test(
 
     assert_eq!(output.status, DigStatus::SERVFAIL);
     assert!(!output.flags.authenticated_data);
+
+    Ok(())
+}
+
+/// This test uses an authoritative server that returns positive responses for the wrong RRset in
+/// response to specific queries.
+#[test]
+fn wrong_rrset_nsec() -> Result<(), Error> {
+    // Use NSEC instead of NSEC3 to simplify manual assembly of negative responses.
+    let sign_settings = SignSettings::default().nsec(Nsec::_1);
+    let leaf_name = FQDN::TEST_TLD.push_label("leaf");
+
+    let (network, _nameservers, resolver) = setup_wrong_rrset(sign_settings)?;
+
+    let client = Client::new(&network)?;
+    let dig_settings = *DigSettings::default().recurse().dnssec().timeout(10);
+
+    // This will get a response containing "other.leaf.testing. A 192.168.5.5". Validation should
+    // fail because the record's name doesn't match the query name.
+    let response = client.dig(
+        dig_settings,
+        resolver.ipv4_addr(),
+        RecordType::A,
+        &leaf_name.push_label("www"),
+    )?;
+    assert_eq!(response.status, DigStatus::SERVFAIL, "{response:?}");
+    if dns_test::SUBJECT.is_unbound() {
+        assert!(
+            response.ede_messages.iter().any(|(ede, message)| {
+                *ede == ExtendedDnsError::RrsigsMissing
+                    && message.as_deref().is_some_and(|msg| {
+                        msg.contains("validation failure <www.leaf.testing. A IN>: no signatures")
+                    })
+            }),
+            "missing expected EDE message: {response:?}"
+        );
+    }
+
+    // This will get a response containing "www.leaf.testing. A 192.168.1.1". Validation should fail
+    // because the record's type doesn't match the query type.
+    let response = client.dig(
+        dig_settings,
+        resolver.ipv4_addr(),
+        RecordType::AAAA,
+        &leaf_name.push_label("www"),
+    )?;
+    assert_eq!(response.status, DigStatus::SERVFAIL, "{response:?}");
+    if dns_test::SUBJECT.is_unbound() {
+        assert!(
+            response.ede_messages.iter().any(|(ede, message)| {
+                *ede == ExtendedDnsError::RrsigsMissing
+                    && message.as_deref().is_some_and(|msg| {
+                        msg.contains(
+                            "validation failure <www.leaf.testing. AAAA IN>: no signatures",
+                        )
+                    })
+            }),
+            "missing expected EDE message: {response:?}"
+        );
+    }
+
+    // This response contains both the wrong RRset in the answer section, and an NSEC record in the
+    // authority section.
+    let response = client.dig(
+        dig_settings,
+        resolver.ipv4_addr(),
+        RecordType::A,
+        &leaf_name.push_label("www2"),
+    )?;
+    assert_eq!(response.status, DigStatus::SERVFAIL, "{response:?}");
+    if dns_test::SUBJECT.is_unbound() {
+        assert!(
+            response.ede_messages.iter().any(|(ede, message)| {
+                *ede == ExtendedDnsError::DnssecBogus
+                    && message.as_deref().is_some_and(|msg| {
+                        msg.contains(
+                            "validation failure <www2.leaf.testing. A IN>: nodata proof failed",
+                        )
+                    })
+            }),
+            "missing expected EDE message: {response:?}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn wrong_rrset_nsec3() -> Result<(), Error> {
+    let sign_settings = SignSettings::default().nsec(Nsec::_3 {
+        iterations: 1,
+        opt_out: false,
+        salt: None,
+    });
+    let leaf_name = FQDN::TEST_TLD.push_label("leaf");
+
+    let (network, _nameservers, resolver) = setup_wrong_rrset(sign_settings)?;
+
+    let client = Client::new(&network)?;
+    let dig_settings = *DigSettings::default().recurse().dnssec().timeout(10);
+
+    // This response contains both the wrong RRset in the answer section, and an NSEC3 record in the
+    // authority section.
+    let response = client.dig(
+        dig_settings,
+        resolver.ipv4_addr(),
+        RecordType::A,
+        &leaf_name.push_label("www2"),
+    )?;
+    assert_eq!(response.status, DigStatus::SERVFAIL, "{response:?}");
+    if dns_test::SUBJECT.is_unbound() {
+        assert!(
+            response.ede_messages.iter().any(|(ede, message)| {
+                *ede == ExtendedDnsError::DnssecBogus
+                    && message.as_deref().is_some_and(|msg| {
+                        msg.contains(
+                            "validation failure <www2.leaf.testing. A IN>: nodata proof failed",
+                        )
+                    })
+            }),
+            "missing expected EDE message: {response:?}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn wrong_rrset_ds() -> Result<(), Error> {
+    let sign_settings = SignSettings::default().nsec(Nsec::_1);
+    let leaf_name = FQDN::TEST_TLD.push_label("leaf");
+    let child_name = leaf_name.push_label("child");
+
+    let (network, _nameservers, resolver) = setup_wrong_rrset(sign_settings)?;
+
+    let client = Client::new(&network)?;
+    let dig_settings = *DigSettings::default().recurse().dnssec().timeout(10);
+
+    // Requests for a referral will get no DNSSEC records, and requests for the DS record itself
+    // will get a different RRset.
+    let response = client.dig(
+        dig_settings,
+        resolver.ipv4_addr(),
+        RecordType::SOA,
+        &child_name,
+    )?;
+    assert_eq!(response.status, DigStatus::SERVFAIL, "{response:?}");
+    if dns_test::SUBJECT.is_unbound() {
+        assert!(response.ede_messages.iter().any(|(ede, message)| {
+            *ede == ExtendedDnsError::NsecMissing
+                && message.as_deref().is_some_and(|msg| {
+                    msg.contains("no DNSSEC records")
+                        && msg.contains("for DS child.leaf.testing. while building chain of trust")
+                })
+        }));
+    }
+
+    Ok(())
+}
+
+fn setup_wrong_rrset(
+    sign_settings: SignSettings,
+) -> Result<(Network, Vec<NameServer<Running>>, Resolver), Error> {
+    let network = Network::new()?;
+
+    let nameservers_ns =
+        NameServer::new(&PEER, FQDN::TEST_DOMAIN, &network)?.sign(sign_settings.clone())?;
+
+    let leaf_name = FQDN::TEST_TLD.push_label("leaf");
+    let child_name = leaf_name.push_label("child");
+
+    let child_ns = NameServer::new(&PEER, child_name.clone(), &network)?;
+    let mut leaf_ns = NameServer::new(
+        &Implementation::test_server("wrong_rrset", Vec::new(), "both"),
+        leaf_name.clone(),
+        &network,
+    )?;
+    leaf_ns.add(A {
+        fqdn: leaf_name.push_label("www"),
+        ttl: 86400,
+        ipv4_addr: Ipv4Addr::new(192, 168, 1, 1),
+    });
+    leaf_ns.add(A {
+        fqdn: leaf_name.push_label("www2"),
+        ttl: 86400,
+        ipv4_addr: Ipv4Addr::new(192, 168, 2, 2),
+    });
+    leaf_ns.add(A {
+        fqdn: leaf_name.push_label("other"),
+        ttl: 86400,
+        ipv4_addr: Ipv4Addr::new(192, 168, 5, 5),
+    });
+    leaf_ns.referral_nameserver(&child_ns);
+    leaf_ns.add(DS {
+        zone: child_name,
+        ttl: 86400,
+        key_tag: u16::MAX,
+        algorithm: 8,
+        digest_type: 2,
+        digest: "0".repeat(64),
+    });
+    let leaf_ns = leaf_ns.sign(sign_settings.clone())?;
+
+    let mut tld_ns = NameServer::new(&PEER, FQDN::TEST_TLD, &network)?;
+    tld_ns.referral_nameserver(&nameservers_ns);
+    tld_ns.add(nameservers_ns.ds().ksk.clone());
+    tld_ns.referral_nameserver(&leaf_ns);
+    tld_ns.add(leaf_ns.ds().ksk.clone());
+    let tld_ns = tld_ns.sign(sign_settings.clone())?;
+
+    let mut root_ns = NameServer::new(&PEER, FQDN::ROOT, &network)?;
+    root_ns.referral_nameserver(&tld_ns);
+    root_ns.add(tld_ns.ds().ksk.clone());
+    let root_ns = root_ns.sign(sign_settings)?;
+
+    let root_hint = root_ns.root_hint();
+    let trust_anchor = root_ns.trust_anchor();
+
+    let nameservers_ns = nameservers_ns.start()?;
+    let leaf_ns = leaf_ns.start()?;
+    let tld_ns = tld_ns.start()?;
+    let root_ns = root_ns.start()?;
+    let child_ns = child_ns.start()?;
+
+    let mut resolver_settings = Resolver::new(&network, root_hint);
+    resolver_settings.trust_anchor(&trust_anchor);
+    if dns_test::SUBJECT.is_unbound() {
+        resolver_settings.extended_dns_errors();
+    }
+    let resolver = resolver_settings.start()?;
+
+    Ok((
+        network,
+        vec![nameservers_ns, leaf_ns, tld_ns, root_ns, child_ns],
+        resolver,
+    ))
+}
+
+/// This is a regression test for how secure/bogus NSEC/NSEC3 records were handled.
+///
+/// Previously, NSEC and NSEC3 records were passed to verify_nsec()/verify_nsec3() if at least one
+/// record in the authority section with the same name passed signature validation. This is
+/// obviously incorrect, because what we care about is whether the NSEC/NSEC3 record passed
+/// signature validation. Only the NSEC case is tested here.
+///
+/// This test uses a server that sends crafted bogus responses exploiting this difference, and
+/// checks whether resolvers correctly reject them. The victim zone contains A records at both a
+/// wildcard name and a regular name. We send a query for the regular name, and the server
+/// constructs a response claiming only the record at the wildcard name exists, doing wildcard
+/// expanson on that record. A tampered NSEC record is included in the response, which will fail
+/// signature validation.
+///
+/// Zone:
+///
+/// ```text
+/// hickory-dns.testing. SOA ...
+/// hickory-dns.testing. NS ...
+/// hickory-dns.testing. NSEC *.hickory-dns.testing. NS SOA RRSIG NSEC DNSKEY
+/// hickory-dns.testing. DNSKEY ...
+/// hickory-dns.testing. RRSIG SOA ...
+/// hickory-dns.testing. RRSIG NS ...
+/// hickory-dns.testing. RRSIG NSEC ...
+/// hickory-dns.testing. RRSIG DNSKEY ...
+/// *.hickory-dns.testing. A 192.168.1.1
+/// *.hickory-dns.testing. NSEC www.hickory-dns.testing. A RRSIG NSEC
+/// *.hickory-dns.testing. RRSIG A ...
+/// *.hickory-dns.testing. RRSIG NSEC ...
+/// www.hickory-dns.testing. A 192.168.2.2
+/// www.hickory-dns.testing. NSEC hickory-dns.testing. A RRSIG NSEC
+/// www.hickory-dns.testing. RRSIG A ...
+/// www.hickory-dns.testing. RRSIG NSEC ...
+/// ```
+///
+/// Forged response:
+///
+/// ```text
+/// ;; QUESTION SECTION:
+/// ; subdomain.www.hickory-dns.testing. IN A
+///
+/// ;; ANSWER SECTION
+/// subdomain.www.hickory-dns.testing. IN A 192.168.1.1
+/// subdomain.www.hickory-dns.testing. IN RRSIG A 13 2 86400 (expiration) (inception) (tag) hickory-dns.testing. (signature)
+/// ; Note that labels=2 indicates this RRSIG record was expanded from the
+/// ; *.hickory-dns.testing. RRSIG record.
+///
+/// ;; AUTHORITY SECTION
+/// *.hickory-dns.testing. IN NSEC z.hickory-dns.testing. A RRSIG NSEC
+/// ; This is modified to prove that subdomain.www.hickory-dns.testing. does not exist.
+/// *.hickory-dns.testing. IN RRSIG NSEC 13 2 86400 (expiration) (inception) (tag) hickory-dns.testing. (signature)
+/// ; The signature is unmodified, so it will not validate.
+/// *.hickory-dns.testing. IN A 192.168.1.1
+/// *.hickory-dns.testing. IN RRSIG A 13 2 86400 (expiration) (inception) (tag) hickory-dns.testing. (signature)
+/// ; This is included to trigger the condition that some record with the same
+/// ; name passed signature validation.
+/// ```
+#[test]
+fn invalid_wildcard_expansion_bogus_nsec_same_name() -> Result<(), Error> {
+    let network = Network::new()?;
+    let sign_settings = SignSettings::default().nsec(Nsec::_1);
+
+    let mut leaf_ns = NameServer::new(
+        &Implementation::test_server(
+            "bogus_wildcard_expansion_nsec_same_name_condition",
+            Vec::new(),
+            "both",
+        ),
+        FQDN::TEST_DOMAIN,
+        &network,
+    )?;
+    leaf_ns.add(A {
+        fqdn: FQDN::TEST_DOMAIN.push_label("*"),
+        ttl: 86400,
+        ipv4_addr: Ipv4Addr::new(192, 168, 1, 1),
+    });
+    leaf_ns.add(A {
+        fqdn: FQDN::TEST_DOMAIN.push_label("www"),
+        ttl: 86400,
+        ipv4_addr: Ipv4Addr::new(192, 168, 2, 2),
+    });
+    let leaf_ns = leaf_ns.sign(sign_settings.clone())?;
+
+    let mut tld_ns = NameServer::new(&PEER, FQDN::TEST_TLD, &network)?;
+    tld_ns.referral_nameserver(&leaf_ns);
+    tld_ns.add(leaf_ns.ds().ksk.clone());
+    let tld_ns = tld_ns.sign(sign_settings.clone())?;
+
+    let mut root_ns = NameServer::new(&PEER, FQDN::ROOT, &network)?;
+    root_ns.referral_nameserver(&tld_ns);
+    root_ns.add(tld_ns.ds().ksk.clone());
+    let root_ns = root_ns.sign(sign_settings.clone())?;
+    let root_hint = root_ns.root_hint();
+    let trust_anchor = root_ns.trust_anchor();
+
+    let _leaf_ns = leaf_ns.start()?;
+    let _tld_ns = tld_ns.start()?;
+    let _root_ns = root_ns.start()?;
+
+    let resolver = Resolver::new(&network, root_hint)
+        .trust_anchor(&trust_anchor)
+        .start()?;
+    let client = Client::new(&network)?;
+    let dig_settings = *DigSettings::default().recurse().dnssec();
+
+    let response = client.dig(
+        dig_settings,
+        resolver.ipv4_addr(),
+        RecordType::A,
+        &FQDN::TEST_DOMAIN.push_label("www").push_label("subdomain"),
+    )?;
+
+    assert_eq!(response.status, DigStatus::SERVFAIL);
 
     Ok(())
 }

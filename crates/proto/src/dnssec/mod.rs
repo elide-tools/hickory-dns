@@ -7,8 +7,10 @@
 
 //! dns security extension related modules
 
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 use core::slice;
 
 #[cfg(feature = "serde")]
@@ -17,7 +19,7 @@ use thiserror::Error;
 
 use crate::dnssec::crypto::Digest;
 use crate::error::ProtoError;
-use crate::rr::{Name, RData, Record, rdata::tsig::TsigAlgorithm};
+use crate::rr::{Name, RData, Record, RecordType, rdata::tsig::TsigAlgorithm};
 use crate::serialize::binary::{BinEncodable, BinEncoder, DecodeError, NameEncoding};
 
 mod algorithm;
@@ -323,13 +325,9 @@ pub enum DnsSecError {
     #[error("hmac validation failure")]
     HmacInvalid,
 
-    /// An error with an arbitrary message, referenced as &'static str
+    /// An error with an arbitrary message
     #[error("{0}")]
-    Message(&'static str),
-
-    /// An error with an arbitrary message, stored as String
-    #[error("{0}")]
-    Msg(String),
+    Message(Cow<'static, str>),
 
     // foreign
     /// An error got returned by the hickory-proto crate
@@ -356,13 +354,13 @@ pub enum DnsSecError {
 
 impl From<String> for DnsSecError {
     fn from(msg: String) -> Self {
-        Self::Msg(msg)
+        Self::Message(msg.into())
     }
 }
 
 impl From<&'static str> for DnsSecError {
     fn from(msg: &'static str) -> Self {
-        Self::Message(msg)
+        Self::Message(msg.into())
     }
 }
 
@@ -371,11 +369,10 @@ impl Clone for DnsSecError {
         use DnsSecError::*;
         match self {
             HmacInvalid => HmacInvalid,
-            Message(msg) => Message(msg),
-            Msg(msg) => Msg(msg.clone()),
+            Message(msg) => Message(msg.clone()),
             // foreign
             Proto(proto) => Proto(proto.clone()),
-            RingKeyRejected(r) => Msg(format!("Ring rejected key: {r}")),
+            RingKeyRejected(r) => Self::from(format!("Ring rejected key: {r}")),
             RingUnspecified(_r) => RingUnspecified(ring_like::Unspecified),
             TsigUnsupportedMacAlgorithm(alg) => TsigUnsupportedMacAlgorithm(alg.clone()),
             TsigWrongKey => TsigWrongKey,
@@ -384,7 +381,7 @@ impl Clone for DnsSecError {
 }
 
 /// DNSSEC status of an answer
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DnssecSummary {
     /// All records have been DNSSEC validated
     Secure,
@@ -396,23 +393,57 @@ pub enum DnssecSummary {
 
 impl DnssecSummary {
     /// Whether the records have been DNSSEC validated or not
+    ///
+    /// RRSIGs are skipped, since only the RRSIG used for verification carries the RRset's proof.
     pub fn from_records<'a>(records: impl Iterator<Item = &'a Record>) -> Self {
-        let mut all_secure = None;
+        let mut accumulator: Option<Self> = None;
         for record in records {
-            match &record.proof {
-                Proof::Secure => {
-                    all_secure.get_or_insert(true);
-                }
-                Proof::Bogus => return Self::Bogus,
-                _ => all_secure = Some(false),
+            if record.record_type() == RecordType::RRSIG {
+                continue;
             }
+
+            accumulator = Some(match accumulator {
+                Some(old) => old.update(record.proof),
+                None => Self::from(record.proof),
+            });
         }
 
-        if all_secure.unwrap_or(false) {
-            Self::Secure
-        } else {
-            Self::Insecure
+        accumulator.unwrap_or(Self::Insecure)
+    }
+
+    /// Combine this DNSSEC status with another [`Proof`] value.
+    pub fn update(self, proof: Proof) -> Self {
+        Ord::min(self, Self::from(proof))
+    }
+}
+
+impl From<Proof> for DnssecSummary {
+    fn from(value: Proof) -> Self {
+        match value {
+            Proof::Secure => Self::Secure,
+            Proof::Insecure | Proof::Indeterminate => Self::Insecure,
+            Proof::Bogus => Self::Bogus,
         }
+    }
+}
+
+impl Ord for DnssecSummary {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Secure, Self::Secure)
+            | (Self::Bogus, Self::Bogus)
+            | (Self::Insecure, Self::Insecure) => Ordering::Equal,
+            (Self::Secure, Self::Insecure | Self::Bogus) => Ordering::Greater,
+            (Self::Bogus, Self::Secure | Self::Insecure) => Ordering::Less,
+            (Self::Insecure, Self::Secure) => Ordering::Less,
+            (Self::Insecure, Self::Bogus) => Ordering::Greater,
+        }
+    }
+}
+
+impl PartialOrd for DnssecSummary {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -511,6 +542,263 @@ mod test_utils {
             neg_dns_key.verify(tbs.as_ref(), &sig).is_err(),
             "algorithm: {:?} (dnskey, neg)",
             neg_pub_key.algorithm(),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+    use core::net::Ipv4Addr;
+
+    use super::rdata::{DNSSECRData, RRSIG, SigInput};
+    use super::*;
+    use crate::rr::SerialNumber;
+
+    fn a_record(name: &Name, proof: Proof) -> Record {
+        let mut record = Record::from_rdata(
+            name.clone(),
+            3600,
+            RData::A(Ipv4Addr::new(192, 0, 2, 1).into()),
+        );
+        record.proof = proof;
+        record
+    }
+
+    fn rrsig_record(name: &Name, algorithm: Algorithm, proof: Proof) -> Record {
+        let input = SigInput {
+            type_covered: RecordType::A,
+            algorithm,
+            num_labels: 2,
+            original_ttl: 3600,
+            sig_expiration: SerialNumber(0),
+            sig_inception: SerialNumber(0),
+            key_tag: 0,
+            signer_name: Name::root(),
+        };
+        let mut record = Record::from_rdata(
+            name.clone(),
+            3600,
+            RData::DNSSEC(DNSSECRData::RRSIG(RRSIG::from_sig(input, vec![]))),
+        );
+        record.proof = proof;
+        record
+    }
+
+    /// Only the RRSIG used for verification is marked, the other one stays Indeterminate.
+    #[test]
+    fn summary_ignores_unused_rrsig() {
+        let name = Name::from_ascii("www.example.").unwrap();
+        let records = [
+            a_record(&name, Proof::Secure),
+            rrsig_record(&name, Algorithm::ECDSAP256SHA256, Proof::Secure),
+            rrsig_record(&name, Algorithm::RSASHA256, Proof::Indeterminate),
+        ];
+
+        assert_eq!(
+            DnssecSummary::from_records(records.iter()),
+            DnssecSummary::Secure
+        );
+    }
+
+    #[test]
+    fn summary_follows_rrset_proof() {
+        let name = Name::from_ascii("www.example.").unwrap();
+        for (proof, expected) in [
+            (Proof::Secure, DnssecSummary::Secure),
+            (Proof::Insecure, DnssecSummary::Insecure),
+            (Proof::Indeterminate, DnssecSummary::Insecure),
+            (Proof::Bogus, DnssecSummary::Bogus),
+        ] {
+            let records = [
+                a_record(&name, proof),
+                rrsig_record(&name, Algorithm::ECDSAP256SHA256, proof),
+            ];
+            assert_eq!(DnssecSummary::from_records(records.iter()), expected);
+        }
+    }
+
+    /// The proof of an RRSIG must not override the proof of the records it covers.
+    #[test]
+    fn summary_ignores_rrsig_proof() {
+        let name = Name::from_ascii("www.example.").unwrap();
+        let records = [
+            a_record(&name, Proof::Bogus),
+            rrsig_record(&name, Algorithm::ECDSAP256SHA256, Proof::Secure),
+        ];
+        assert_eq!(
+            DnssecSummary::from_records(records.iter()),
+            DnssecSummary::Bogus
+        );
+
+        let records = [
+            a_record(&name, Proof::Insecure),
+            rrsig_record(&name, Algorithm::ECDSAP256SHA256, Proof::Secure),
+        ];
+        assert_eq!(
+            DnssecSummary::from_records(records.iter()),
+            DnssecSummary::Insecure
+        );
+    }
+
+    #[test]
+    fn summary_of_rrsigs_only_is_insecure() {
+        let name = Name::from_ascii("www.example.").unwrap();
+        let records = [rrsig_record(
+            &name,
+            Algorithm::ECDSAP256SHA256,
+            Proof::Secure,
+        )];
+        assert_eq!(
+            DnssecSummary::from_records(records.iter()),
+            DnssecSummary::Insecure
+        );
+        assert_eq!(
+            DnssecSummary::from_records([].iter()),
+            DnssecSummary::Insecure
+        );
+    }
+
+    /// Pin down the behavior of DnssecSummary on all possible combinations of proofs.
+    #[test]
+    fn summary_powerset() {
+        let name = Name::from_ascii("www.example.").unwrap();
+
+        assert_eq!(
+            DnssecSummary::from_records([].iter()),
+            DnssecSummary::Insecure
+        );
+        assert_eq!(
+            DnssecSummary::from_records([a_record(&name, Proof::Secure)].iter()),
+            DnssecSummary::Secure
+        );
+        assert_eq!(
+            DnssecSummary::from_records([a_record(&name, Proof::Insecure)].iter()),
+            DnssecSummary::Insecure
+        );
+        assert_eq!(
+            DnssecSummary::from_records([a_record(&name, Proof::Bogus)].iter()),
+            DnssecSummary::Bogus
+        );
+        assert_eq!(
+            DnssecSummary::from_records([a_record(&name, Proof::Indeterminate)].iter()),
+            DnssecSummary::Insecure
+        );
+        assert_eq!(
+            DnssecSummary::from_records(
+                [
+                    a_record(&name, Proof::Secure),
+                    a_record(&name, Proof::Insecure)
+                ]
+                .iter()
+            ),
+            DnssecSummary::Insecure
+        );
+        assert_eq!(
+            DnssecSummary::from_records(
+                [
+                    a_record(&name, Proof::Secure),
+                    a_record(&name, Proof::Bogus)
+                ]
+                .iter()
+            ),
+            DnssecSummary::Bogus
+        );
+        assert_eq!(
+            DnssecSummary::from_records(
+                [
+                    a_record(&name, Proof::Secure),
+                    a_record(&name, Proof::Indeterminate)
+                ]
+                .iter()
+            ),
+            DnssecSummary::Insecure
+        );
+        assert_eq!(
+            DnssecSummary::from_records(
+                [
+                    a_record(&name, Proof::Insecure),
+                    a_record(&name, Proof::Bogus)
+                ]
+                .iter()
+            ),
+            DnssecSummary::Bogus
+        );
+        assert_eq!(
+            DnssecSummary::from_records(
+                [
+                    a_record(&name, Proof::Insecure),
+                    a_record(&name, Proof::Indeterminate)
+                ]
+                .iter()
+            ),
+            DnssecSummary::Insecure
+        );
+        assert_eq!(
+            DnssecSummary::from_records(
+                [
+                    a_record(&name, Proof::Bogus),
+                    a_record(&name, Proof::Indeterminate)
+                ]
+                .iter()
+            ),
+            DnssecSummary::Bogus
+        );
+        assert_eq!(
+            DnssecSummary::from_records(
+                [
+                    a_record(&name, Proof::Secure),
+                    a_record(&name, Proof::Insecure),
+                    a_record(&name, Proof::Bogus)
+                ]
+                .iter()
+            ),
+            DnssecSummary::Bogus
+        );
+        assert_eq!(
+            DnssecSummary::from_records(
+                [
+                    a_record(&name, Proof::Secure),
+                    a_record(&name, Proof::Insecure),
+                    a_record(&name, Proof::Indeterminate)
+                ]
+                .iter()
+            ),
+            DnssecSummary::Insecure
+        );
+        assert_eq!(
+            DnssecSummary::from_records(
+                [
+                    a_record(&name, Proof::Secure),
+                    a_record(&name, Proof::Bogus),
+                    a_record(&name, Proof::Indeterminate)
+                ]
+                .iter()
+            ),
+            DnssecSummary::Bogus
+        );
+        assert_eq!(
+            DnssecSummary::from_records(
+                [
+                    a_record(&name, Proof::Insecure),
+                    a_record(&name, Proof::Bogus),
+                    a_record(&name, Proof::Indeterminate)
+                ]
+                .iter()
+            ),
+            DnssecSummary::Bogus
+        );
+        assert_eq!(
+            DnssecSummary::from_records(
+                [
+                    a_record(&name, Proof::Secure),
+                    a_record(&name, Proof::Insecure),
+                    a_record(&name, Proof::Bogus),
+                    a_record(&name, Proof::Indeterminate)
+                ]
+                .iter()
+            ),
+            DnssecSummary::Bogus
         );
     }
 }

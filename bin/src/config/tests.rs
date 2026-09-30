@@ -30,7 +30,9 @@ fn test_read_config() {
     assert_eq!(config.listen_port, 53);
     assert_eq!(config.listen_addrs_ipv4, Vec::<Ipv4Addr>::new());
     assert_eq!(config.listen_addrs_ipv6, Vec::<Ipv6Addr>::new());
-    assert_eq!(config.tcp_request_timeout, Duration::from_secs(5));
+    assert_eq!(config.handshake_timeout, Some(Duration::from_secs(5)));
+    assert_eq!(config.request_timeout, Some(Duration::from_secs(5)));
+    assert_eq!(config.idle_timeout, Some(Duration::from_secs(5)));
     assert_eq!(config.directory, Path::new("/var/named"));
 
     assert_eq!(config.zones[0].zone, "localhost");
@@ -99,11 +101,24 @@ fn test_parse_toml() {
     let config = Config::from_toml("listen_addrs_ipv6 = [\"::0\", \"::1\"]").unwrap();
     assert_eq!(
         config.listen_addrs_ipv6,
-        vec![Ipv6Addr::UNSPECIFIED, Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)]
+        vec![Ipv6Addr::UNSPECIFIED, Ipv6Addr::LOCALHOST]
     );
 
-    let config = Config::from_toml("tcp_request_timeout = 25").unwrap();
-    assert_eq!(config.tcp_request_timeout, Duration::from_secs(25));
+    let config = Config::from_toml("request_timeout = 25").unwrap();
+    assert_eq!(config.request_timeout, Some(Duration::from_secs(25)));
+
+    let config = Config::from_toml("request_timeout = 0.1").unwrap();
+    assert_eq!(config.request_timeout, Some(Duration::from_millis(100)));
+
+    let config = Config::from_toml("request_timeout = 0").unwrap();
+    assert_eq!(config.request_timeout, None);
+
+    let config = Config::from_toml("request_timeout = 0.0").unwrap();
+    assert_eq!(config.request_timeout, None);
+
+    Config::from_toml("request_timeout = -1").unwrap_err();
+
+    Config::from_toml("request_timeout = -1.0").unwrap_err();
 
     let config = Config::from_toml("directory = \"/dev/null\"").unwrap();
     assert_eq!(config.directory, Path::new("/dev/null"));
@@ -225,8 +240,6 @@ define_test_config!(consulting_blocklist);
 define_test_config!(dns_over_https);
 #[cfg(feature = "__tls")]
 define_test_config!(dns_over_tls_rustls_and_openssl);
-#[cfg(feature = "__tls")]
-define_test_config!(dns_over_tls);
 #[cfg(all(feature = "__dnssec", feature = "sqlite"))]
 define_test_config!(dnssec_with_update);
 define_test_config!(example);
@@ -288,29 +301,26 @@ impl Iterator for TableMutator<'_> {
                     self.nested_array_mutator = None;
                 }
             }
-            if let Some(key) = self.key_iter.next() {
-                if key == "protocol" || key == "dnssec_policy" {
-                    // Skip the `protocol` key; apparently `deny_unknown_fields` does not work
-                    // on enum variants, so we just skip it here.
-                    // https://github.com/serde-rs/serde/issues/2294
-                    continue;
-                }
+            let key = self.key_iter.next()?;
+            if key == "protocol" || key == "dnssec_policy" {
+                // Skip the `protocol` key; apparently `deny_unknown_fields` does not work
+                // on enum variants, so we just skip it here.
+                // https://github.com/serde-rs/serde/issues/2294
+                continue;
+            }
 
-                match self.original.get(key).unwrap() {
-                    Value::String(_)
-                    | Value::Integer(_)
-                    | Value::Float(_)
-                    | Value::Boolean(_)
-                    | Value::Datetime(_) => {}
-                    Value::Array(array) => {
-                        self.nested_array_mutator = Some((key, Box::new(ArrayMutator::new(array))));
-                    }
-                    Value::Table(table) => {
-                        self.nested_table_mutator = Some((key, Box::new(TableMutator::new(table))));
-                    }
+            match self.original.get(key).unwrap() {
+                Value::String(_)
+                | Value::Integer(_)
+                | Value::Float(_)
+                | Value::Boolean(_)
+                | Value::Datetime(_) => {}
+                Value::Array(array) => {
+                    self.nested_array_mutator = Some((key, Box::new(ArrayMutator::new(array))));
                 }
-            } else {
-                return None;
+                Value::Table(table) => {
+                    self.nested_table_mutator = Some((key, Box::new(TableMutator::new(table))));
+                }
             }
         }
     }
@@ -359,24 +369,19 @@ impl Iterator for ArrayMutator<'_> {
                     self.nested_array_mutator = None;
                 }
             }
-            if let Some(index) = self.index_iter.next() {
-                match self.original.get(index).unwrap() {
-                    Value::String(_)
-                    | Value::Integer(_)
-                    | Value::Float(_)
-                    | Value::Boolean(_)
-                    | Value::Datetime(_) => {}
-                    Value::Array(array) => {
-                        self.nested_array_mutator =
-                            Some((index, Box::new(ArrayMutator::new(array))));
-                    }
-                    Value::Table(table) => {
-                        self.nested_table_mutator =
-                            Some((index, Box::new(TableMutator::new(table))));
-                    }
+            let index = self.index_iter.next()?;
+            match self.original.get(index).unwrap() {
+                Value::String(_)
+                | Value::Integer(_)
+                | Value::Float(_)
+                | Value::Boolean(_)
+                | Value::Datetime(_) => {}
+                Value::Array(array) => {
+                    self.nested_array_mutator = Some((index, Box::new(ArrayMutator::new(array))));
                 }
-            } else {
-                return None;
+                Value::Table(table) => {
+                    self.nested_table_mutator = Some((index, Box::new(TableMutator::new(table))));
+                }
             }
         }
     }
@@ -466,6 +471,13 @@ fn test_reject_unknown_fields() {
                 #[cfg(not(feature = "recursor"))]
                 if _store_type == "recursor" {
                     println!("skipping due to recursor store");
+                    skip = true;
+                    break;
+                }
+
+                #[cfg(not(feature = "__dnssec"))]
+                if store.contains_key("dnssec_policy") {
+                    println!("skipping due to dnssec_policy setting");
                     skip = true;
                     break;
                 }

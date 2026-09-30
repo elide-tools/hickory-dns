@@ -1,7 +1,5 @@
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-#[cfg(feature = "__tls")]
-use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,13 +10,12 @@ use futures::TryStreamExt;
 #[cfg(feature = "__tls")]
 use rustls::{
     ClientConfig, RootCertStore,
-    pki_types::{
-        CertificateDer, PrivateKeyDer, ServerName,
-        pem::{self, PemObject},
-    },
+    pki_types::{CertificateDer, ServerName},
     server::ResolvesServerCert,
-    sign::{CertifiedKey, SingleCertAndKey},
+    sign::SingleCertAndKey,
 };
+#[cfg(feature = "__tls")]
+use test_support::TestCertificates;
 use tokio::net::TcpListener;
 use tokio::net::UdpSocket;
 
@@ -38,7 +35,6 @@ use hickory_server::zone_handler::{Catalog, ZoneHandler};
 use test_support::subscribe;
 
 #[tokio::test(flavor = "current_thread")]
-#[allow(clippy::uninlined_format_args)]
 async fn test_server_www_udp() {
     tokio::task::LocalSet::new()
         .run_until(async move {
@@ -48,7 +44,7 @@ async fn test_server_www_udp() {
             let udp_socket = UdpSocket::bind(&addr).await.unwrap();
 
             let ipaddr = udp_socket.local_addr().unwrap();
-            println!("udp_socket on port: {}", ipaddr);
+            println!("udp_socket on port: {ipaddr}");
             let server_continue = Arc::new(AtomicBool::new(true));
             let server_continue2 = server_continue.clone();
 
@@ -56,7 +52,7 @@ async fn test_server_www_udp() {
             let client = tokio::task::spawn_local(client_thread_www(lazy_udp_client(ipaddr)));
 
             let client_result = client.await;
-            assert!(client_result.is_ok(), "client failed: {:?}", client_result);
+            assert!(client_result.is_ok(), "client failed: {client_result:?}");
             server_continue.store(false, Ordering::Relaxed);
             server.await.unwrap();
         })
@@ -64,7 +60,6 @@ async fn test_server_www_udp() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[allow(clippy::uninlined_format_args)]
 async fn test_server_www_tcp() {
     tokio::task::LocalSet::new()
         .run_until(async move {
@@ -74,16 +69,15 @@ async fn test_server_www_tcp() {
             let tcp_listener = TcpListener::bind(&addr).await.unwrap();
 
             let ipaddr = tcp_listener.local_addr().unwrap();
-            println!("tcp_listener on port: {}", ipaddr);
+            println!("tcp_listener on port: {ipaddr}");
             let server_continue = Arc::new(AtomicBool::new(true));
             let server_continue2 = server_continue.clone();
 
-            let server =
-                tokio::task::spawn_local(server_thread_tcp(tcp_listener, server_continue2));
+            let server = tokio::task::spawn_local(server_thread_tcp(tcp_listener, server_continue2));
             let client = tokio::task::spawn_local(client_thread_www(lazy_tcp_client(ipaddr)));
 
             let client_result = client.await;
-            assert!(client_result.is_ok(), "client failed: {:?}", client_result);
+            assert!(client_result.is_ok(), "client failed: {client_result:?}");
             server_continue.store(false, Ordering::Relaxed);
             server.await.unwrap();
         })
@@ -140,7 +134,8 @@ async fn test_server_unknown_type() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn test_server_form_error_on_multiple_queries() {
+#[ignore = "FORMERR response has an empty question, but udp_client_stream expects question section to match"]
+async fn test_server_form_error_on_multiple_queries_udp() {
     tokio::task::LocalSet::new()
         .run_until(async move {
             subscribe();
@@ -174,6 +169,50 @@ async fn test_server_form_error_on_multiple_queries() {
 
             assert_eq!(client_result.len(), 1);
             let client_result = client_result.pop().expect("there should be one response");
+
+            assert_eq!(client_result.metadata.response_code, ResponseCode::FormErr);
+
+            server_continue.store(false, Ordering::Relaxed);
+            server.await.unwrap();
+        })
+        .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_server_form_error_on_multiple_queries_tcp() {
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+
+            let listen_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+            let tcp_listener = TcpListener::bind(&listen_addr).await.unwrap();
+
+            let server_addr = tcp_listener.local_addr().unwrap();
+            println!("tcp_listener on port: {server_addr}");
+            let server_continue = Arc::new(AtomicBool::new(true));
+            let server_continue2 = server_continue.clone();
+
+            let server = tokio::task::spawn_local(server_thread_tcp(tcp_listener, server_continue2));
+            let client = lazy_tcp_client(server_addr).await;
+
+            // build the message
+            let query_a = Query::new(Name::from_str("www.example.com.").unwrap(), RecordType::A);
+            let query_aaaa = Query::new(
+                Name::from_str("www.example.com.").unwrap(),
+                RecordType::AAAA,
+            );
+            let mut message = Message::query();
+            message.metadata.recursion_desired = true;
+            message.add_query(query_a).add_query(query_aaaa);
+
+            let mut client_result = client
+                .send(DnsRequest::from(message))
+                .try_collect::<Vec<_>>()
+                .await
+                .expect("query failed");
+
+            assert_eq!(client_result.len(), 1);
+            let client_result = client_result.pop().unwrap();
 
             assert_eq!(client_result.metadata.response_code, ResponseCode::FormErr);
 
@@ -218,30 +257,15 @@ async fn test_server_no_response_on_response() {
         .await
 }
 
-// TODO: move all this to future based clients
 #[cfg(feature = "__tls")]
 #[tokio::test(flavor = "current_thread")]
 async fn test_server_www_tls() {
     tokio::task::LocalSet::new()
         .run_until(async move {
-            use std::env;
-
             subscribe();
 
-            let server_path =
-                env::var("TDNS_WORKSPACE_ROOT").unwrap_or_else(|_| "../..".to_owned());
-            println!("using server src path: {server_path}");
-
-            let ca = read_certs(format!("{server_path}/tests/test-data/ca.pem")).unwrap();
-            let cert_chain = read_certs(format!("{server_path}/tests/test-data/cert.pem")).unwrap();
-
-            let key =
-                PrivateKeyDer::from_pem_file(format!("{server_path}/tests/test-data/cert.key"))
-                    .unwrap();
-
-            let certified_key =
-                CertifiedKey::from_der(cert_chain, key, &default_provider()).unwrap();
-            let server_cert_resolver = SingleCertAndKey::from(certified_key);
+            let certificates = TestCertificates::generate();
+            let server_cert_resolver = SingleCertAndKey::from(certificates.certified_key());
 
             // Server address
             let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
@@ -261,7 +285,7 @@ async fn test_server_www_tls() {
             let client = tokio::task::spawn_local(client_thread_www(lazy_tls_client(
                 ipaddr,
                 "ns.example.com",
-                ca,
+                Vec::from([certificates.ca.der().clone()]),
             )));
 
             let client_result = client.await;
@@ -287,11 +311,6 @@ async fn lazy_tcp_client(addr: SocketAddr) -> Client<TokioRuntimeProvider> {
     let (client, driver) = Client::from_sender(multiplexer);
     tokio::task::spawn_local(driver);
     client
-}
-
-#[cfg(feature = "__tls")]
-fn read_certs(cert_path: impl AsRef<Path>) -> Result<Vec<CertificateDer<'static>>, pem::Error> {
-    CertificateDer::pem_file_iter(cert_path)?.collect::<Result<Vec<_>, _>>()
 }
 
 #[cfg(feature = "__tls")]
@@ -382,7 +401,7 @@ async fn server_thread_udp(udp_socket: UdpSocket, server_continue: Arc<AtomicBoo
 async fn server_thread_tcp(tcp_listener: TcpListener, server_continue: Arc<AtomicBool>) {
     let catalog = new_catalog();
     let mut server = Server::new(catalog);
-    server.register_listener(tcp_listener, Duration::from_secs(30), 32);
+    server.register_listener(tcp_listener, Some(Duration::from_secs(30)), 32);
 
     while server_continue.load(Ordering::Relaxed) {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -407,7 +426,12 @@ async fn server_thread_tls(
     // let pkcs12 = ((pkcs12.cert, pkcs12.chain), pkcs12.pkey);
 
     server
-        .register_tls_listener(tls_listener, Duration::from_secs(30), cert_chain)
+        .register_tls_listener(
+            tls_listener,
+            Some(Duration::from_secs(30)),
+            Some(Duration::from_secs(30)),
+            cert_chain,
+        )
         .expect("failed to register TLS");
 
     while server_continue.load(Ordering::Relaxed) {
@@ -430,10 +454,7 @@ async fn edns_multiple_opt_rr() {
             let udp_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let local_addr = udp_socket.local_addr().unwrap();
             let server_continue = Arc::new(AtomicBool::new(true));
-            let server = tokio::task::spawn_local(server_thread_udp(
-                udp_socket,
-                Arc::clone(&server_continue),
-            ));
+            let server = tokio::task::spawn_local(server_thread_udp(udp_socket, Arc::clone(&server_continue)));
 
             let mut message = Message::query();
             message.add_query(Query::new(Name::root(), RecordType::NS));

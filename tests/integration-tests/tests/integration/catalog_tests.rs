@@ -133,8 +133,7 @@ async fn test_catalog_lookup() {
 
             let mut question = Message::query();
 
-            let mut query = Query::root();
-            query.set_name(origin.into());
+            let query = Query::new(origin.into(), RecordType::A);
 
             question.add_query(query);
 
@@ -173,8 +172,7 @@ async fn test_catalog_lookup() {
 
             // other zone
             let mut question = Message::query();
-            let mut query = Query::root();
-            query.set_name(test_origin.into());
+            let query = Query::new(test_origin.into(), RecordType::A);
 
             question.add_query(query);
 
@@ -228,9 +226,7 @@ async fn test_catalog_lookup_soa() {
 
             let mut question = Message::query();
 
-            let mut query = Query::root();
-            query.set_name(origin.into());
-            query.set_query_type(RecordType::SOA);
+            let query = Query::new(origin.into(), RecordType::SOA);
 
             question.add_query(query);
 
@@ -306,8 +302,7 @@ async fn test_catalog_nx_soa() {
 
             let mut question = Message::query();
 
-            let mut query = Query::root();
-            query.set_name(Name::parse("nx.example.com.", None).unwrap());
+            let query = Query::new(Name::parse("nx.example.com.", None).unwrap(), RecordType::A);
 
             question.add_query(query);
 
@@ -353,6 +348,70 @@ async fn test_catalog_nx_soa() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[allow(clippy::unreadable_literal)]
+async fn test_catalog_soa_query_for_nx_name() {
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+
+            let example = create_example();
+            let origin = example.origin().clone();
+
+            let mut catalog = Catalog::new();
+            catalog.upsert(origin, vec![Arc::new(example)]);
+
+            let mut question = Message::query();
+
+            let query = Query::new(
+                Name::parse("nx.example.com.", None).unwrap(),
+                RecordType::SOA,
+            );
+
+            question.add_query(query);
+
+            // temp request
+            let question_bytes = question.to_bytes().unwrap();
+            let question_req =
+                Request::from_bytes(question_bytes, ([127, 0, 0, 1], 5553).into(), Protocol::Udp)
+                    .unwrap();
+
+            let response_handler = TestResponseHandler::new();
+            catalog
+                .lookup(
+                    &question_req,
+                    None,
+                    TokioTime::current_time(),
+                    response_handler.clone(),
+                )
+                .await;
+            let result = response_handler.into_message().await;
+
+            assert_eq!(result.metadata.response_code, ResponseCode::NXDomain);
+            assert_eq!(result.metadata.message_type, MessageType::Response);
+            assert!(result.metadata.authoritative);
+            assert!(result.answers.is_empty());
+
+            let authorities = result.authorities;
+
+            assert_eq!(authorities.len(), 1);
+            assert_eq!(authorities.first().unwrap().record_type(), RecordType::SOA);
+            assert_eq!(
+                authorities.first().unwrap().data,
+                RData::SOA(SOA::new(
+                    Name::parse("sns.dns.icann.org.", None).unwrap(),
+                    Name::parse("noc.dns.icann.org.", None).unwrap(),
+                    2015082403,
+                    7200,
+                    3600,
+                    1209600,
+                    3600,
+                ))
+            );
+        })
+        .await
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn test_non_authoritive_nx_refused() {
     tokio::task::LocalSet::new()
         .run_until(async move {
@@ -366,9 +425,7 @@ async fn test_non_authoritive_nx_refused() {
 
             let mut question = Message::query();
 
-            let mut query = Query::root();
-            query.set_name(Name::parse("com.", None).unwrap());
-            query.set_query_type(RecordType::SOA);
+            let query = Query::new(Name::parse("com.", None).unwrap(), RecordType::SOA);
 
             question.add_query(query);
 
@@ -428,9 +485,7 @@ async fn test_axfr_allow_all() {
             let mut catalog = Catalog::new();
             catalog.upsert(origin.clone(), vec![Arc::new(test)]);
 
-            let mut query = Query::root();
-            query.set_name(origin.clone().into());
-            query.set_query_type(RecordType::AXFR);
+            let query = Query::new(origin.clone().into(), RecordType::AXFR);
 
             let mut question = Message::query();
             question.add_query(query);
@@ -540,9 +595,7 @@ async fn test_axfr_deny_all() {
             let mut catalog = Catalog::new();
             catalog.upsert(origin.clone(), vec![Arc::new(test)]);
 
-            let mut query = Query::root();
-            query.set_name(origin.into());
-            query.set_query_type(RecordType::AXFR);
+            let query = Query::new(origin.into(), RecordType::AXFR);
 
             let mut question = Message::query();
             question.add_query(query);
@@ -630,9 +683,7 @@ async fn test_axfr_deny_unsigned() {
             let mut catalog = Catalog::new();
             catalog.upsert(origin.clone(), vec![Arc::new(test)]);
 
-            let mut query = Query::root();
-            query.set_name(origin.into());
-            query.set_query_type(RecordType::AXFR);
+            let query = Query::new(origin.into(), RecordType::AXFR);
 
             let mut question = Message::query();
             question.add_query(query);
@@ -768,9 +819,7 @@ async fn test_nsid_enabled_and_requested() {
 }
 
 fn test_nsid_request(origin: LowerName, request_nsid: bool) -> Request {
-    let mut query = Query::root();
-    query.set_name(origin.into());
-    query.set_query_type(RecordType::A);
+    let query = Query::new(origin.into(), RecordType::A);
 
     let mut question_edns = Edns::new();
     if request_nsid {
@@ -787,15 +836,93 @@ fn test_nsid_request(origin: LowerName, request_nsid: bool) -> Request {
     Request::from_bytes(question_bytes, ([127, 0, 0, 1], 5553).into(), Protocol::Udp).unwrap()
 }
 
+// The DO bit should not be reflected in the response if the client did
+// not set it in the request
+#[tokio::test(flavor = "current_thread")]
+async fn test_do_bit_not_reflected_when_not_requested() {
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+
+            let mem_handler = create_test();
+            let origin = mem_handler.origin().clone();
+            let mut catalog = Catalog::new();
+            catalog.upsert(origin.clone(), vec![Arc::new(mem_handler)]);
+
+            let mut question_edns = Edns::new();
+            question_edns.set_dnssec_ok(false);
+            let request = test_edns_request(origin, question_edns);
+
+            let response_handler = TestResponseHandler::new();
+            let _ = catalog
+                .handle_request::<_, TokioTime>(&request, response_handler.clone())
+                .await;
+            let response = response_handler.into_message().await;
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+
+            let edns = response.edns.as_ref().expect("missing response EDNS");
+            assert!(
+                !edns.flags().dnssec_ok,
+                "server reflected the DO bit even though the client did not request it"
+            );
+        })
+        .await
+}
+
+// The DO bit should be reflected in the response when the client
+// set it in the request and DNSSEC is enabled
+#[tokio::test(flavor = "current_thread")]
+#[cfg(feature = "__dnssec")]
+async fn test_do_bit_reflected_when_requested() {
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            subscribe();
+
+            let mem_handler = create_test();
+            let origin = mem_handler.origin().clone();
+            let mut catalog = Catalog::new();
+            catalog.upsert(origin.clone(), vec![Arc::new(mem_handler)]);
+
+            let mut question_edns = Edns::new();
+            question_edns.set_dnssec_ok(true);
+            let request = test_edns_request(origin, question_edns);
+
+            let response_handler = TestResponseHandler::new();
+            let _ = catalog
+                .handle_request::<_, TokioTime>(&request, response_handler.clone())
+                .await;
+            let response = response_handler.into_message().await;
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+
+            let edns = response.edns.as_ref().expect("missing response EDNS");
+            assert!(
+                edns.flags().dnssec_ok,
+                "server lacks the DO bit even though the client requested it"
+            );
+        })
+        .await
+}
+
+/// Build an `A` query for `origin` carrying the given EDNS options.
+fn test_edns_request(origin: LowerName, edns: Edns) -> Request {
+    let query = Query::new(origin.into(), RecordType::A);
+
+    let mut question = Message::query();
+    question.add_query(query);
+    question.set_edns(edns);
+
+    let question_bytes = question.to_bytes().unwrap();
+    Request::from_bytes(question_bytes, ([127, 0, 0, 1], 5553).into(), Protocol::Udp).unwrap()
+}
+
 // TODO: add this test
 // #[test]
 // fn test_truncated_returns_records() {
 
 // }
 
-// TODO: these should be moved to the battery tests
 #[tokio::test(flavor = "current_thread")]
-async fn test_cname_additionals() {
+async fn test_cname_alias() {
     tokio::task::LocalSet::new()
         .run_until(async move {
             subscribe();
@@ -808,9 +935,7 @@ async fn test_cname_additionals() {
 
             let mut question = Message::query();
 
-            let mut query = Query::root();
-            query.set_name(Name::from_str("alias.example.com.").unwrap());
-            query.set_query_type(RecordType::A);
+            let query = Query::new(Name::from_str("alias.example.com.").unwrap(), RecordType::A);
 
             question.add_query(query);
 
@@ -835,26 +960,22 @@ async fn test_cname_additionals() {
             assert_eq!(result.metadata.response_code, ResponseCode::NoError);
 
             let answers = result.answers;
-            assert_eq!(answers.len(), 1);
-            assert_eq!(answers.first().unwrap().record_type(), RecordType::CNAME);
+            assert_eq!(answers.len(), 2);
+            assert_eq!(answers[0].record_type(), RecordType::CNAME);
             assert_eq!(
-                answers.first().unwrap().data,
+                answers[0].data,
                 RData::CNAME(CNAME(Name::from_str("www.example.com.").unwrap()))
             );
+            assert_eq!(answers[1].record_type(), RecordType::A);
+            assert_eq!(answers[1].data, RData::A(A::new(93, 184, 215, 14)));
 
-            let additionals = result.additionals;
-            assert!(!additionals.is_empty());
-            assert_eq!(additionals.first().unwrap().record_type(), RecordType::A);
-            assert_eq!(
-                additionals.first().unwrap().data,
-                RData::A(A::new(93, 184, 215, 14))
-            );
+            assert!(result.additionals.is_empty());
         })
         .await
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn test_multiple_cname_additionals() {
+async fn test_cname_chain() {
     tokio::task::LocalSet::new()
         .run_until(async move {
             subscribe();
@@ -867,9 +988,10 @@ async fn test_multiple_cname_additionals() {
 
             let mut question = Message::query();
 
-            let mut query = Query::root();
-            query.set_name(Name::from_str("alias2.example.com.").unwrap());
-            query.set_query_type(RecordType::A);
+            let query = Query::new(
+                Name::from_str("alias2.example.com.").unwrap(),
+                RecordType::A,
+            );
 
             question.add_query(query);
 
@@ -894,32 +1016,22 @@ async fn test_multiple_cname_additionals() {
             assert_eq!(result.metadata.response_code, ResponseCode::NoError);
 
             let answers = result.answers;
-            assert_eq!(answers.len(), 1);
-            assert_eq!(answers.first().unwrap().record_type(), RecordType::CNAME);
+            // alias2 -> alias -> www: full CNAME chain + terminal A in ANSWER
+            assert_eq!(answers.len(), 3);
+            assert_eq!(answers[0].record_type(), RecordType::CNAME);
             assert_eq!(
-                answers.first().unwrap().data,
+                answers[0].data,
                 RData::CNAME(CNAME(Name::from_str("alias.example.com.").unwrap()))
             );
-
-            // we should have the intermediate record
-            let additionals = result.additionals;
-            assert!(!additionals.is_empty());
+            assert_eq!(answers[1].record_type(), RecordType::CNAME);
             assert_eq!(
-                additionals.first().unwrap().record_type(),
-                RecordType::CNAME
-            );
-            assert_eq!(
-                additionals.first().unwrap().data,
+                answers[1].data,
                 RData::CNAME(CNAME(Name::from_str("www.example.com.").unwrap()))
             );
+            assert_eq!(answers[2].record_type(), RecordType::A);
+            assert_eq!(answers[2].data, RData::A(A::new(93, 184, 215, 14)));
 
-            // final record should be the actual
-            assert!(!additionals.is_empty());
-            assert_eq!(additionals.last().unwrap().record_type(), RecordType::A);
-            assert_eq!(
-                additionals.last().unwrap().data,
-                RData::A(A::new(93, 184, 215, 14))
-            );
+            assert!(result.additionals.is_empty());
         })
         .await
 }
@@ -1143,9 +1255,7 @@ mod dnssec {
             .run_until(async move {
                 let catalog = make_catalog();
 
-                let mut query = Query::root();
-                query.set_name(Name::from_str("test.com.").unwrap());
-                query.set_query_type(RecordType::DNSKEY);
+                let query = Query::new(Name::from_str("test.com.").unwrap(), RecordType::DNSKEY);
 
                 // Check DNSKEY + RRSIG
                 {
@@ -1178,9 +1288,7 @@ mod dnssec {
 
                 // Check NSEC3
                 {
-                    let mut query = Query::root();
-                    query.set_name(Name::from_str("test.com.").unwrap());
-                    query.set_query_type(RecordType::NSEC);
+                    let query = Query::new(Name::from_str("test.com.").unwrap(), RecordType::NSEC);
 
                     let result = run_query(&catalog, query).await;
                     assert!(result.answers.is_empty());
@@ -1224,9 +1332,8 @@ mod dnssec {
 
                 // Check NSEC3PARAM
                 {
-                    let mut query = Query::root();
-                    query.set_name(Name::from_str("test.com.").unwrap());
-                    query.set_query_type(RecordType::NSEC3PARAM);
+                    let query =
+                        Query::new(Name::from_str("test.com.").unwrap(), RecordType::NSEC3PARAM);
 
                     let result = run_query(&catalog, query).await;
 

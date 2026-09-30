@@ -21,6 +21,7 @@ use core::str::FromStr;
 use std::{fs, path::Path};
 
 use crate::dnssec::PublicKey;
+use crate::rr::{LowerName, Name};
 use crate::serialize::txt::ParseError;
 use crate::serialize::txt::trust_anchor::{self, Entry};
 
@@ -33,13 +34,11 @@ const ROOT_ANCHOR_2024: &[u8] = include_bytes!("roots/38696.rsa");
 /// The root set of trust anchors for validating DNSSEC, anything in this set will be trusted
 #[derive(Clone)]
 pub struct TrustAnchors {
-    // TODO: these should also store some information, or more specifically, metadata from the signed
-    //  public certificate.
-    pkeys: Vec<PublicKeyBuf>,
+    public_keys: Vec<(LowerName, PublicKeyBuf)>,
 }
 
 impl TrustAnchors {
-    /// loads a trust anchor from a file of DNSKEY records
+    /// Loads a trust anchor from a file of DNSKEY records.
     pub fn from_file(path: &Path) -> Result<Self, ParseError> {
         Self::from_str(&fs::read_to_string(path)?)
     }
@@ -48,42 +47,43 @@ impl TrustAnchors {
     ///
     /// If you want to use the default root anchors, use `TrustAnchor::default()`.
     pub fn empty() -> Self {
-        Self { pkeys: vec![] }
+        Self {
+            public_keys: vec![],
+        }
     }
 
-    /// determines if the key is in the trust anchor set
-    pub fn contains<P: PublicKey + ?Sized>(&self, other_key: &P) -> bool {
-        self.pkeys.iter().any(|k| {
-            other_key.public_bytes() == k.public_bytes() && other_key.algorithm() == k.algorithm()
-        })
+    /// Determines if the key and name is in the trust anchor set.
+    pub fn contains<P: PublicKey + ?Sized>(&self, public_key: &P, name: &LowerName) -> bool {
+        self.public_keys
+            .iter()
+            .any(|(trust_anchor_name, trust_anchor_public_key)| {
+                trust_anchor_name == name
+                    && trust_anchor_public_key.public_bytes() == public_key.public_bytes()
+                    && trust_anchor_public_key.algorithm() == public_key.algorithm()
+            })
     }
 
-    /// inserts the trust_anchor to the trusted chain
-    pub fn insert<P: PublicKey + ?Sized>(&mut self, public_key: &P) -> bool {
-        if self.contains(public_key) {
+    /// Inserts a public key as a trust anchor.
+    pub fn insert<P: PublicKey + ?Sized>(&mut self, public_key: &P, name: LowerName) -> bool {
+        if self.contains(public_key, &name) {
             return false;
         }
 
-        self.pkeys.push(PublicKeyBuf::new(
-            public_key.public_bytes().to_vec(),
-            public_key.algorithm(),
+        self.public_keys.push((
+            name,
+            PublicKeyBuf::new(public_key.public_bytes().to_vec(), public_key.algorithm()),
         ));
         true
     }
 
-    /// get the trust anchor at the specified index
-    pub fn get(&self, idx: usize) -> Option<&PublicKeyBuf> {
-        self.pkeys.get(idx)
-    }
-
-    /// number of keys in trust_anchor
+    /// Number of keys.
     pub fn len(&self) -> usize {
-        self.pkeys.len()
+        self.public_keys.len()
     }
 
-    /// returns true if there are no keys in the trust_anchor
+    /// Returns true if there are no keys.
     pub fn is_empty(&self) -> bool {
-        self.pkeys.is_empty()
+        self.public_keys.is_empty()
     }
 }
 
@@ -94,27 +94,31 @@ impl FromStr for TrustAnchors {
         let parser = trust_anchor::Parser::new(input);
         let entries = parser.parse()?;
 
-        let mut pkeys = Vec::new();
+        let mut public_keys = Vec::new();
         for entry in entries {
             let Entry::DNSKEY(record) = entry;
             let dnskey = record.data();
             let key = dnskey.key()?;
-            pkeys.push(PublicKeyBuf::new(
-                key.public_bytes().to_vec(),
-                dnskey.algorithm(),
-            ));
+            let public_key_buf = PublicKeyBuf::new(key.public_bytes().to_vec(), dnskey.algorithm());
+            public_keys.push((record.name().into(), public_key_buf));
         }
 
-        Ok(Self { pkeys })
+        Ok(Self { public_keys })
     }
 }
 
 impl Default for TrustAnchors {
     fn default() -> Self {
         Self {
-            pkeys: vec![
-                PublicKeyBuf::new(ROOT_ANCHOR_2018.to_owned(), Algorithm::RSASHA256),
-                PublicKeyBuf::new(ROOT_ANCHOR_2024.to_owned(), Algorithm::RSASHA256),
+            public_keys: vec![
+                (
+                    Name::root().into(),
+                    PublicKeyBuf::new(ROOT_ANCHOR_2018.to_owned(), Algorithm::RSASHA256),
+                ),
+                (
+                    Name::root().into(),
+                    PublicKeyBuf::new(ROOT_ANCHOR_2024.to_owned(), Algorithm::RSASHA256),
+                ),
             ],
         }
     }
@@ -122,18 +126,20 @@ impl Default for TrustAnchors {
 
 #[cfg(test)]
 mod tests {
-    use crate::dnssec::{
-        Algorithm, PublicKey, PublicKeyBuf,
-        trust_anchor::{ROOT_ANCHOR_2024, TrustAnchors},
+    use crate::{
+        dnssec::{
+            Algorithm, PublicKeyBuf,
+            trust_anchor::{ROOT_ANCHOR_2024, TrustAnchors},
+        },
+        rr::Name,
     };
     use alloc::borrow::ToOwned;
 
     #[test]
     fn test_contains_dnskey_bytes() {
         let trust = TrustAnchors::default();
-        assert_eq!(trust.get(1).unwrap().public_bytes(), ROOT_ANCHOR_2024);
         let pub_key = PublicKeyBuf::new(ROOT_ANCHOR_2024.to_owned(), Algorithm::RSASHA256);
-        assert!(trust.contains(&pub_key));
+        assert!(trust.contains(&pub_key, &Name::root().into()));
     }
 
     #[test]

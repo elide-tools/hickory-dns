@@ -7,6 +7,8 @@
 
 //! Configuration module for the server binary, `hickory-dns`.
 
+#[cfg(windows)]
+use std::env;
 #[cfg(feature = "__tls")]
 use std::ffi::OsStr;
 #[cfg(feature = "prometheus-metrics")]
@@ -29,7 +31,11 @@ use rustls::{
     server::ResolvesServerCert,
     sign::{CertifiedKey, SingleCertAndKey},
 };
-use serde::de::{self, MapAccess, SeqAccess, Visitor};
+// `IgnoredAny` is only used by the fallback store variants below, so it is
+// unused when every store feature is enabled.
+#[allow(unused_imports)]
+use serde::de::IgnoredAny;
+use serde::de::{self, Error as _, MapAccess, SeqAccess, Visitor};
 use serde::{self, Deserialize, Deserializer};
 use thiserror::Error;
 use tracing::{debug, info};
@@ -113,12 +119,21 @@ pub(crate) struct Config {
     #[cfg(feature = "prometheus-metrics")]
     #[serde(default)]
     pub(crate) disable_prometheus: bool,
-    /// Timeout associated to a request before it is closed.
+    /// Timeout for performing TLS or QUIC handshakes.
     #[serde(
-        deserialize_with = "parse_request_timeout",
+        deserialize_with = "parse_timeout",
+        default = "default_handshake_timeout"
+    )]
+    pub(crate) handshake_timeout: Option<Duration>,
+    /// Timeout for receiving a complete request over a connection.
+    #[serde(
+        deserialize_with = "parse_timeout",
         default = "default_request_timeout"
     )]
-    pub(crate) tcp_request_timeout: Duration,
+    pub(crate) request_timeout: Option<Duration>,
+    /// Timeout before closing an idle connection.
+    #[serde(deserialize_with = "parse_timeout", default = "default_idle_timeout")]
+    pub(crate) idle_timeout: Option<Duration>,
     /// Whether to respect the SSLKEYLOGFILE environment variable.
     ///
     /// This should only be enabled WITH CARE! When enabled, and the SSLKEYLOGFILE environment
@@ -140,8 +155,13 @@ pub(crate) struct Config {
     /// Group to run the server as.
     ///
     /// Only supported on Unix-like platforms. If the real or effective UID of the hickory process
-    /// is root, we will attempt to change to this group (or to nobody if no group is specified here.)
+    /// is root, we will attempt to change to this group (or to nogroup if no group is specified here.)
     pub group: Option<String>,
+    /// Whether to drop privileges on startup. Defaults to true.
+    /// Set to false in container/namespace environments where
+    /// /etc/passwd is not available.
+    #[serde(default = "default_drop_privileges")]
+    pub(crate) drop_privileges: bool,
     /// List of configurations for zones
     #[serde(default)]
     #[serde(deserialize_with = "deserialize_with_file")]
@@ -240,6 +260,10 @@ impl Default for TcpSocketConfig {
             response_buffer_size: default_tcp_response_buffer_size(),
         }
     }
+}
+
+fn default_drop_privileges() -> bool {
+    true
 }
 
 fn default_tcp_listen_backlog() -> i32 {
@@ -385,6 +409,13 @@ impl ZoneConfig {
                                 .await?;
                             Arc::new(handler)
                         }
+                        #[cfg(not(feature = "sqlite"))]
+                        ServerStoreConfig::Sqlite(_) => {
+                            return Err(ProtoError::from(
+                                "store type `sqlite` requires the `sqlite` Cargo feature, \
+                                 which was not enabled when this binary was built",
+                            ));
+                        }
                         _ => return Err(ProtoError::from(EMPTY_STORES)),
                     };
 
@@ -398,7 +429,7 @@ impl ZoneConfig {
                 );
 
                 #[cfg_attr(
-                    not(any(feature = "blocklist", feature = "resolver")),
+                    not(any(feature = "blocklist", feature = "resolver", feature = "recursor")),
                     allow(unreachable_code, unused_variables, clippy::never_loop)
                 )]
                 for store in stores {
@@ -432,6 +463,27 @@ impl ZoneConfig {
 
                             Arc::new(recursor)
                         }
+                        #[cfg(not(feature = "blocklist"))]
+                        ExternalStoreConfig::Blocklist(_) => {
+                            return Err(ProtoError::from(
+                                "store type `blocklist` requires the `blocklist` Cargo feature, \
+                                 which was not enabled when this binary was built",
+                            ));
+                        }
+                        #[cfg(not(feature = "resolver"))]
+                        ExternalStoreConfig::Forward(_) => {
+                            return Err(ProtoError::from(
+                                "store type `forward` requires the `resolver` Cargo feature, \
+                                 which was not enabled when this binary was built",
+                            ));
+                        }
+                        #[cfg(not(feature = "recursor"))]
+                        ExternalStoreConfig::Recursor(_) => {
+                            return Err(ProtoError::from(
+                                "store type `recursor` requires the `recursor` Cargo feature, \
+                                 which was not enabled when this binary was built",
+                            ));
+                        }
                         _ => return Err(ProtoError::from(EMPTY_STORES)),
                     };
 
@@ -447,6 +499,10 @@ impl ZoneConfig {
     // TODO this is a little ugly for the parse, b/c there is no terminal char
     /// returns the name of the Zone, i.e. the `example.com` of `www.example.com.`
     pub(crate) fn zone(&self) -> Result<Name, ProtoError> {
+        if self.zone.is_empty() {
+            return Err(ProtoError::from("zone name cannot be empty"));
+        }
+
         Name::parse(&self.zone, Some(&Name::new()))
     }
 
@@ -528,6 +584,8 @@ impl ServerZoneConfig {
             #[cfg(feature = "sqlite")]
             ServerStoreConfig::Sqlite(sqlite_config) => Some(&*sqlite_config.zone_path),
             ServerStoreConfig::Default => None,
+            #[cfg(not(feature = "sqlite"))]
+            ServerStoreConfig::Sqlite(_) => None,
         })
     }
 
@@ -560,6 +618,12 @@ pub(crate) enum ServerStoreConfig {
     /// Sqlite based configuration file
     #[cfg(feature = "sqlite")]
     Sqlite(SqliteConfig),
+    /// Fallback variant for when the `sqlite` feature is not enabled.
+    ///
+    /// Serde will parse the config, and the error is returned when the store is used, so that
+    /// the user learns the feature is missing rather than that the store type is unknown.
+    #[cfg(not(feature = "sqlite"))]
+    Sqlite(IgnoredAny),
     /// This is used by the configuration processing code to represent a deprecated or main-block config without an associated store.
     #[default]
     Default,
@@ -574,12 +638,21 @@ pub(crate) enum ExternalStoreConfig {
     /// Blocklist configuration
     #[cfg(feature = "blocklist")]
     Blocklist(BlocklistConfig),
+    /// Fallback variant for when the `blocklist` feature is not enabled.
+    #[cfg(not(feature = "blocklist"))]
+    Blocklist(IgnoredAny),
     /// Forwarding Resolver
     #[cfg(feature = "resolver")]
     Forward(ForwardConfig),
+    /// Fallback variant for when the `resolver` feature is not enabled.
+    #[cfg(not(feature = "resolver"))]
+    Forward(IgnoredAny),
     /// Recursive Resolver
     #[cfg(feature = "recursor")]
     Recursor(Box<RecursiveConfig>),
+    /// Fallback variant for when the `recursor` feature is not enabled.
+    #[cfg(not(feature = "recursor"))]
+    Recursor(IgnoredAny),
     /// This is used by the configuration processing code to represent a deprecated or main-block config without an associated store.
     #[default]
     Default,
@@ -723,12 +796,30 @@ pub(crate) enum ConfigError {
     ZoneParse(#[from] ParseError),
 }
 
-fn parse_request_timeout<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
-    Ok(Duration::from_secs(u64::deserialize(deserializer)?))
+/// Parse a timeout configuration value, in seconds.
+///
+/// If the value is null or zero, the timeout is disabled.
+fn parse_timeout<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Duration>, D::Error> {
+    let seconds = f64::deserialize(deserializer)?;
+    if seconds == 0.0 {
+        return Ok(None);
+    }
+    if seconds.is_sign_negative() {
+        return Err(D::Error::custom("timeout duration was negative"));
+    }
+    Ok(Some(Duration::from_secs_f64(seconds)))
 }
 
-fn default_request_timeout() -> Duration {
-    Duration::from_secs(5)
+fn default_handshake_timeout() -> Option<Duration> {
+    Some(Duration::from_secs(5))
+}
+
+fn default_request_timeout() -> Option<Duration> {
+    Some(Duration::from_secs(5))
+}
+
+fn default_idle_timeout() -> Option<Duration> {
+    Some(Duration::from_secs(5))
 }
 
 #[cfg(feature = "__https")]
@@ -736,8 +827,18 @@ fn default_http_endpoint() -> String {
     DEFAULT_DNS_QUERY_PATH.to_string()
 }
 
+#[cfg(not(windows))]
 fn default_directory() -> PathBuf {
-    PathBuf::from("/var/named") // TODO what about windows (do I care? ;)
+    PathBuf::from("/var/named")
+}
+
+#[cfg(windows)]
+fn default_directory() -> PathBuf {
+    let mut path = env::var_os("SYSTEMROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("C:\\Windows"));
+    path.push("System32\\Dns");
+    path
 }
 
 fn default_port() -> u16 {

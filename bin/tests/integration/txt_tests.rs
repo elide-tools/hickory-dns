@@ -12,7 +12,6 @@ use test_support::subscribe;
 
 // TODO: split this test up to test each thing separately
 #[tokio::test(flavor = "current_thread")]
-#[allow(clippy::cognitive_complexity)]
 async fn test_zone() {
     tokio::task::LocalSet::new().run_until(async move {
     subscribe();

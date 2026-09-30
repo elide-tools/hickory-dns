@@ -282,13 +282,20 @@ impl DnsServer {
                 disable_quic: _,
             #[cfg(feature = "prometheus-metrics")]
                 disable_prometheus: _,
-            tcp_request_timeout,
+            #[cfg_attr(
+                not(any(feature = "__tls", feature = "__https", feature = "__quic")),
+                allow(unused)
+            )]
+            handshake_timeout,
+            request_timeout,
+            idle_timeout,
             #[cfg(feature = "__tls")]
             ssl_keylog_enabled,
             directory,
             user,
             group,
             zones,
+            drop_privileges,
             #[cfg(feature = "__tls")]
             tls_cert,
             #[cfg(feature = "__https")]
@@ -353,7 +360,10 @@ impl DnsServer {
         let mut setup = ServerSetup {
             listen_addrs,
             server: &mut server,
-            tcp_request_timeout,
+            #[cfg(any(feature = "__tls", feature = "__https", feature = "__quic"))]
+            handshake_timeout,
+            request_timeout,
+            idle_timeout,
             #[cfg(any(feature = "__tls", feature = "__https", feature = "__quic"))]
             cert_resolver: tls_cert
                 .as_ref()
@@ -415,12 +425,14 @@ impl DnsServer {
 
         // Drop privileges on Unix systems if running as root.
         #[cfg(target_family = "unix")]
-        check_drop_privs(
-            user.as_deref().unwrap_or(DEFAULT_USER),
-            group.as_deref().unwrap_or(DEFAULT_GROUP),
-        )?;
+        if drop_privileges {
+            check_drop_privs(
+                user.as_deref().unwrap_or(DEFAULT_USER),
+                group.as_deref().unwrap_or(DEFAULT_GROUP),
+            )?;
+        }
         #[cfg(not(target_family = "unix"))]
-        if user.is_some() || group.is_some() {
+        if drop_privileges && (user.is_some() || group.is_some()) {
             return Err("dropping privileges is only supported on Unix systems".to_string());
         }
 
@@ -498,7 +510,13 @@ impl DnsServer {
 struct ServerSetup<'a> {
     listen_addrs: Vec<IpAddr>,
     server: &'a mut Server<Catalog>,
-    tcp_request_timeout: Duration,
+    /// Timeout for performing TLS or QUIC handshakes.
+    #[cfg(any(feature = "__tls", feature = "__https", feature = "__quic"))]
+    handshake_timeout: Option<Duration>,
+    /// Timeout for receiving a complete request over a connection.
+    request_timeout: Option<Duration>,
+    /// Timeout before closing an idle connection.
+    idle_timeout: Option<Duration>,
     #[cfg(any(feature = "__tls", feature = "__https", feature = "__quic"))]
     cert_resolver: Option<Arc<dyn ResolvesServerCert>>,
     #[cfg(any(feature = "__tls", feature = "__https", feature = "__quic"))]
@@ -556,12 +574,26 @@ impl ServerSetup<'_> {
 
             self.server.register_listener(
                 tcp_listener,
-                self.tcp_request_timeout,
+                self.stream_timeout(),
                 self.tcp_socket_config.response_buffer_size,
             );
         }
 
         Ok(())
+    }
+
+    /// Computes the timeout to be passed to `TimeoutStream`.
+    ///
+    /// This adds the request timeout and idle timeout together, or returns None if either timeout
+    /// has been disabled. Since `TimeoutStream` applies a timeout to the combination of waiting
+    /// for the next request to begin and waiting for the request to be read to the end, we need
+    /// to combine these two timeout configuration parameters. If either timeout has been disabled,
+    /// then `TimeoutStream`'s timeout should be disabled entirely.
+    fn stream_timeout(&self) -> Option<Duration> {
+        match (self.request_timeout, self.idle_timeout) {
+            (Some(request_timeout), Some(idle_timeout)) => Some(request_timeout + idle_timeout),
+            _ => None,
+        }
     }
 
     #[cfg(feature = "__tls")]
@@ -593,7 +625,8 @@ impl ServerSetup<'_> {
             self.server
                 .register_tls_listener_with_tls_config(
                     tls_listener,
-                    self.tcp_request_timeout,
+                    self.handshake_timeout,
+                    self.stream_timeout(),
                     Arc::new(tls_config),
                 )
                 .map_err(|err| format!("failed to register TLS listener: {err}"))?;
@@ -635,7 +668,9 @@ impl ServerSetup<'_> {
             self.server
                 .register_https_listener_with_tls_config(
                     https_listener,
-                    self.tcp_request_timeout,
+                    self.handshake_timeout,
+                    self.idle_timeout,
+                    self.request_timeout,
                     Arc::new(tls_config),
                     dns_hostname.map(|s| s.to_owned()),
                     http_endpoint.to_owned(),
@@ -675,7 +710,9 @@ impl ServerSetup<'_> {
             self.server
                 .register_quic_listener_and_tls_config(
                     quic_listener,
-                    self.tcp_request_timeout,
+                    self.handshake_timeout,
+                    self.idle_timeout,
+                    self.request_timeout,
                     Arc::new(tls_config),
                 )
                 .map_err(|err| format!("failed to register QUIC listener: {err}"))?;
@@ -857,13 +894,18 @@ fn parse_nsid_payload(raw_payload: &str) -> Result<NSIDPayload, ProtoError> {
     } else {
         raw_payload.as_bytes().to_vec()
     };
+    if bytes.len() > usize::from(u16::MAX / 2) {
+        // Don't allow extremely large NSID options that would keep us from fitting the OPT record
+        // in a response.
+        return Err(ProtoError::from("NSID payload is too long"));
+    }
     NSIDPayload::new(bytes)
 }
 
 #[cfg(target_family = "unix")]
 const DEFAULT_USER: &str = "nobody";
 #[cfg(target_family = "unix")]
-const DEFAULT_GROUP: &str = "nobody";
+const DEFAULT_GROUP: &str = "nogroup";
 
 #[cfg(test)]
 mod tests {
@@ -888,8 +930,12 @@ mod tests {
 
     #[test]
     fn test_nsid_payload_too_long() {
-        let too_large = "x".repeat(u16::MAX as usize + 1);
+        let too_large = "x".repeat(65536);
         let err = parse_nsid_payload(&too_large).unwrap_err();
-        assert_eq!(err.to_string(), "NSID EDNS payload too large");
+        assert_eq!(err.to_string(), "NSID payload is too long");
+
+        let too_large = "x".repeat(32768);
+        let err = parse_nsid_payload(&too_large).unwrap_err();
+        assert_eq!(err.to_string(), "NSID payload is too long");
     }
 }

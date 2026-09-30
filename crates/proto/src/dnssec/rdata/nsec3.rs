@@ -274,6 +274,22 @@ impl NSEC3 {
         &self.type_bit_maps
     }
 
+    /// Returns true if this NSEC3 is an ancestor delegation.
+    ///
+    /// Per [RFC 6840 §4.1] and [RFC 5155 §8.3], such an NSEC3 sits on the
+    /// parent side of a zone cut (its bitmap has `NS` set with `SOA` clear, or
+    /// asserts a `DNAME` at the owner) and authenticates only the absence of
+    /// `DS` at its owner, not the absence of any name below the cut, nor any
+    /// other type at the owner.
+    ///
+    /// [RFC 6840 §4.1]: https://www.rfc-editor.org/rfc/rfc6840#section-4.1
+    /// [RFC 5155 §8.3]: https://www.rfc-editor.org/rfc/rfc5155#section-8.3
+    pub fn is_ancestor_delegation(&self) -> bool {
+        let types = &self.type_bit_maps;
+        types.contains(RecordType::DNAME)
+            || (types.contains(RecordType::NS) && !types.contains(RecordType::SOA))
+    }
+
     /// Flags for encoding
     pub fn flags(&self) -> u8 {
         let mut flags: u8 = 0;
@@ -300,9 +316,7 @@ impl BinEncodable for NSEC3 {
 }
 
 impl<'r> RecordDataDecodable<'r> for NSEC3 {
-    fn read_data(decoder: &mut BinDecoder<'r>, length: Restrict<u16>) -> Result<Self, DecodeError> {
-        let start_idx = decoder.index();
-
+    fn read_data(decoder: &mut BinDecoder<'r>) -> Result<Self, DecodeError> {
         let hash_algorithm = Nsec3HashAlgorithm::try_from(
             decoder.read_u8()?.unverified(/*Algorithm verified as safe*/),
         )?;
@@ -316,19 +330,11 @@ impl<'r> RecordDataDecodable<'r> for NSEC3 {
 
         // read the salt
         let salt_len = decoder.read_u8()?.map(|u| u as usize);
-        let salt_len_max = length
-            .map(|u| u as usize)
-            .checked_sub(decoder.index() - start_idx)
-            .map_err(|len| DecodeError::IncorrectRDataLengthRead {
-                read: decoder.index() - start_idx,
-                len,
-            })?;
+        let salt_len_max = decoder.len();
         let salt_len = salt_len
-            .verify_unwrap(|salt_len| {
-                *salt_len <= salt_len_max.unverified(/*safe in comparison usage*/)
-            })
+            .verify_unwrap(|salt_len| *salt_len <= salt_len_max)
             .map_err(|salt_len| DecodeError::IncorrectRDataLengthRead {
-                read: salt_len_max.unverified(/*safe in error context*/),
+                read: salt_len_max,
                 len: salt_len,
             })?;
         let salt: Vec<u8> =
@@ -336,39 +342,18 @@ impl<'r> RecordDataDecodable<'r> for NSEC3 {
 
         // read the hashed_owner_name
         let hash_len = decoder.read_u8()?.map(|u| u as usize);
-        let hash_len_max = length
-            .map(|u| u as usize)
-            .checked_sub(decoder.index() - start_idx)
-            .map_err(|len| DecodeError::IncorrectRDataLengthRead {
-                read: decoder.index() - start_idx,
-                len,
-            })?;
+        let hash_len_max = decoder.len();
         let hash_len = hash_len
-            .verify_unwrap(|hash_len| {
-                *hash_len <= hash_len_max.unverified(/*safe in comparison usage*/)
-            })
+            .verify_unwrap(|hash_len| *hash_len <= hash_len_max)
             .map_err(|hash_len| DecodeError::IncorrectRDataLengthRead {
-                read: hash_len_max.unverified(/*safe in error context*/),
+                read: hash_len_max,
                 len: hash_len,
             })?;
         let next_hashed_owner_name: Vec<u8> =
             decoder.read_vec(hash_len)?.unverified(/*will fail in usage if invalid*/);
 
         // read the bitmap
-        let offset = u16::try_from(decoder.index() - start_idx).map_err(|_| {
-            DecodeError::IncorrectRDataLengthRead {
-                read: decoder.index() - start_idx,
-                len: u16::MAX as usize,
-            }
-        })?;
-        let bit_map_len =
-            length
-                .checked_sub(offset)
-                .map_err(|len| DecodeError::IncorrectRDataLengthRead {
-                    read: offset as usize,
-                    len: len as usize,
-                })?;
-        let record_types = RecordTypeSet::read_data(decoder, bit_map_len)?;
+        let record_types = RecordTypeSet::read_data(decoder)?;
 
         Ok(Self::with_record_type_set(
             hash_algorithm,
@@ -534,8 +519,7 @@ mod tests {
         println!("bytes: {bytes:?}");
 
         let mut decoder: BinDecoder<'_> = BinDecoder::new(bytes);
-        let restrict = Restrict::new(bytes.len() as u16);
-        let read_rdata = NSEC3::read_data(&mut decoder, restrict).expect("Decoding error");
+        let read_rdata = NSEC3::read_data(&mut decoder).expect("Decoding error");
         assert_eq!(rdata, read_rdata);
     }
 
@@ -578,8 +562,7 @@ mod tests {
         println!("bytes: {bytes:?}");
 
         let mut decoder: BinDecoder<'_> = BinDecoder::new(bytes);
-        let restrict = Restrict::new(bytes.len() as u16);
-        let read_rdata = NSEC3::read_data(&mut decoder, restrict).expect("Decoding error");
+        let read_rdata = NSEC3::read_data(&mut decoder).expect("Decoding error");
         assert_eq!(rdata_wo, read_rdata);
     }
 }

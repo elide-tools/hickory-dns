@@ -520,7 +520,7 @@ async fn test_updates() {
                 )
                 .unwrap();
                 let mut trust_anchor = TrustAnchors::empty();
-                trust_anchor.insert(&verify_key.to_public_key().unwrap());
+                trust_anchor.insert(&verify_key.to_public_key().unwrap(), Name::root().into());
 
                 let origin: Name = Name::parse("example.com.", None).unwrap();
 

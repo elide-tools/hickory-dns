@@ -138,6 +138,20 @@ impl NSEC {
     pub fn type_set(&self) -> &RecordTypeSet {
         &self.type_bit_maps
     }
+
+    /// Returns true if this NSEC is an ancestor delegation.
+    ///
+    /// Per [RFC 6840 §4.1], such an NSEC sits on the parent side of a zone cut
+    /// (its bitmap has `NS` set with `SOA` clear, or asserts a `DNAME` at the
+    /// owner) and authenticates only the absence of `DS` at its owner, not the
+    /// absence of any name below the cut, nor any other type at the owner.
+    ///
+    /// [RFC 6840 §4.1]: https://www.rfc-editor.org/rfc/rfc6840#section-4.1
+    pub fn is_ancestor_delegation(&self) -> bool {
+        let types = &self.type_bit_maps;
+        types.contains(RecordType::DNAME)
+            || (types.contains(RecordType::NS) && !types.contains(RecordType::SOA))
+    }
 }
 
 impl BinEncodable for NSEC {
@@ -163,25 +177,9 @@ impl BinEncodable for NSEC {
 }
 
 impl<'r> RecordDataDecodable<'r> for NSEC {
-    fn read_data(decoder: &mut BinDecoder<'r>, length: Restrict<u16>) -> Result<Self, DecodeError> {
-        let start_idx = decoder.index();
-
+    fn read_data(decoder: &mut BinDecoder<'r>) -> Result<Self, DecodeError> {
         let next_domain_name = Name::read(decoder)?;
-
-        let offset = u16::try_from(decoder.index() - start_idx).map_err(|_| {
-            DecodeError::IncorrectRDataLengthRead {
-                read: decoder.index() - start_idx,
-                len: u16::MAX as usize,
-            }
-        })?;
-        let bit_map_len =
-            length
-                .checked_sub(offset)
-                .map_err(|len| DecodeError::IncorrectRDataLengthRead {
-                    read: offset as usize,
-                    len: len as usize,
-                })?;
-        let type_bit_maps = RecordTypeSet::read_data(decoder, bit_map_len)?;
+        let type_bit_maps = RecordTypeSet::read_data(decoder)?;
 
         Ok(Self {
             next_domain_name,
@@ -285,8 +283,7 @@ mod tests {
         println!("bytes: {bytes:?}");
 
         let mut decoder: BinDecoder<'_> = BinDecoder::new(bytes);
-        let restrict = Restrict::new(bytes.len() as u16);
-        let read_rdata = NSEC::read_data(&mut decoder, restrict).expect("Decoding error");
+        let read_rdata = NSEC::read_data(&mut decoder).expect("Decoding error");
         assert_eq!(rdata, read_rdata);
     }
 
@@ -318,8 +315,7 @@ mod tests {
         assert_eq!(encoder.into_bytes(), bytes);
 
         let mut decoder = BinDecoder::new(bytes);
-        let decoded = NSEC::read_data(&mut decoder, Restrict::new(bytes.len() as u16))
-            .expect("Decoding error");
+        let decoded = NSEC::read_data(&mut decoder).expect("Decoding error");
         assert_eq!(decoded, rdata);
     }
 }

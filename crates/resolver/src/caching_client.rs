@@ -10,11 +10,12 @@
 use std::{
     borrow::Cow,
     future::Future,
+    sync::LazyLock,
     time::{Duration, Instant},
 };
 
-use once_cell::sync::Lazy;
-
+#[cfg(feature = "__dnssec")]
+use crate::proto::dnssec::DnssecSummary;
 use crate::{
     cache::{MAX_TTL, ResponseCache, TtlConfig},
     lookup::Lookup,
@@ -27,18 +28,19 @@ use crate::{
         rr::{
             DNSClass, Name, RData, Record, RecordRef, RecordType,
             domain::usage::{
-                DEFAULT, IN_ADDR_ARPA_127, INVALID, IP6_ARPA_1, LOCAL,
-                LOCALHOST as LOCALHOST_usage, ONION, ResolverUsage,
+                ResolverUsage, is_in_addr_arpa_127, is_invalid, is_ip6_arpa_loopback, is_local,
+                is_localhost, is_onion,
             },
             rdata::{A, AAAA, CNAME, PTR},
         },
     },
 };
 
-static LOCALHOST: Lazy<RData> =
-    Lazy::new(|| RData::PTR(PTR(Name::from_ascii("localhost.").unwrap())));
-static LOCALHOST_V4: Lazy<RData> = Lazy::new(|| RData::A(A::new(127, 0, 0, 1)));
-static LOCALHOST_V6: Lazy<RData> = Lazy::new(|| RData::AAAA(AAAA::new(0, 0, 0, 0, 0, 0, 0, 1)));
+static LOCALHOST: LazyLock<RData> =
+    LazyLock::new(|| RData::PTR(PTR(Name::from_ascii("localhost.").unwrap())));
+static LOCALHOST_V4: LazyLock<RData> = LazyLock::new(|| RData::A(A::new(127, 0, 0, 1)));
+static LOCALHOST_V6: LazyLock<RData> =
+    LazyLock::new(|| RData::AAAA(AAAA::new(0, 0, 0, 0, 0, 0, 0, 1)));
 
 /// Counts the depth of CNAME query resolutions.
 #[derive(Default, Clone, Copy)]
@@ -134,16 +136,15 @@ where
         // special use rules only apply to the IN Class
         if query.query_class == DNSClass::IN {
             let usage = match &query.name {
-                n if LOCALHOST_usage.zone_of(n) => &*LOCALHOST_usage,
-                n if IN_ADDR_ARPA_127.zone_of(n) => &*LOCALHOST_usage,
-                n if IP6_ARPA_1.zone_of(n) => &*LOCALHOST_usage,
-                n if INVALID.zone_of(n) => &*INVALID,
-                n if LOCAL.zone_of(n) => &*LOCAL,
-                n if ONION.zone_of(n) => &*ONION,
-                _ => &*DEFAULT,
+                n if is_localhost(n) || is_in_addr_arpa_127(n) || is_ip6_arpa_loopback(n) => {
+                    ResolverUsage::Loopback
+                }
+                n if is_invalid(n) || is_onion(n) => ResolverUsage::NxDomain,
+                n if is_local(n) => ResolverUsage::LinkLocal,
+                _ => ResolverUsage::Normal,
             };
 
-            match usage.resolver() {
+            match usage {
                 ResolverUsage::Loopback => match query.query_type {
                     // TODO: look in hosts for these ips/names first...
                     RecordType::A => return Ok(Lookup::from_rdata(query, LOCALHOST_V4.clone())),
@@ -199,6 +200,29 @@ where
         } else {
             response_message
         };
+
+        // TODO: This doesn't yet take into account the CD flag. There is not yet a way to pass it
+        // from the ForwarderZoneHandler, through the Resolver public API, to here.
+        #[cfg(feature = "__dnssec")]
+        if is_dnssec {
+            let summary_opt = match &response_message {
+                Ok(response) => Some(DnssecSummary::from_records(response.answers.iter())),
+                Err(NetError::Dns(DnsError::Nsec {
+                    response, proof, ..
+                })) => {
+                    Some(DnssecSummary::from_records(response.authorities.iter()).update(*proof))
+                }
+                _ => None,
+            };
+            if let Some(DnssecSummary::Bogus) = summary_opt {
+                #[cfg(feature = "metrics")]
+                client
+                    .cache_metrics
+                    .cache_miss_duration
+                    .record(request_start.elapsed());
+                return Err(NetError::Dns(DnsError::DnssecBogus));
+            }
+        }
 
         // TODO: take all records and cache them?
         //  if it's DNSSEC they must be signed, otherwise?
@@ -551,16 +575,16 @@ enum Records<F> {
 // see also the lookup_tests.rs in integration-tests crate
 #[cfg(test)]
 mod tests {
-    use std::net::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
     use std::str::FromStr;
-    use std::time::*;
+    use std::time::{Duration, Instant};
 
     use futures_executor::block_on;
     use test_support::subscribe;
 
     use super::*;
     use crate::cache::TtlConfig;
-    use crate::lookup_ip::tests::*;
+    use crate::lookup_ip::tests::{empty, error, mock, v4_message};
     use crate::proto::op::{Message, Query};
     use crate::proto::rr::rdata::{NS, SRV};
     use crate::proto::rr::{Name, Record};
@@ -912,7 +936,7 @@ mod tests {
     //                 Name::from_str("www.example.com.").unwrap(),
     //             )),
     //             RData::A(Ipv4Addr::LOCALHOST),
-    //             //RData::AAAA(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)),
+    //             //RData::AAAA(Ipv6Addr::LOCALHOST),
     //         ]
     //     );
     // }
@@ -1741,10 +1765,7 @@ mod tests {
         }
 
         {
-            let query = Query::new(
-                Name::from(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)),
-                RecordType::PTR,
-            );
+            let query = Query::new(Name::from(Ipv6Addr::LOCALHOST), RecordType::PTR);
             let lookup = block_on(client.lookup(query.clone(), DnsRequestOptions::default()))
                 .expect("should have returned localhost");
             assert_eq!(lookup.query(), &query);
@@ -1776,10 +1797,7 @@ mod tests {
 
         assert!(
             block_on(client.lookup(
-                Query::new(
-                    Name::from(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)),
-                    RecordType::MX
-                ),
+                Query::new(Name::from(Ipv6Addr::LOCALHOST), RecordType::MX),
                 DnsRequestOptions::default()
             ))
             .is_err()

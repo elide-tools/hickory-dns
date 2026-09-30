@@ -39,7 +39,7 @@ use crate::{
     },
     proto::{
         op::{DnsRequest, DnsRequestOptions, DnsResponse, Query},
-        rr::domain::usage::ONION,
+        rr::domain::usage::is_onion,
         rr::{IntoName, Name, RData, Record, RecordType},
     },
 };
@@ -257,7 +257,7 @@ impl<R: ConnectionProvider> Resolver<R> {
     fn build_names(&self, name: Name) -> Vec<Name> {
         // if it's fully qualified, we can short circuit the lookup logic
         if name.is_fqdn()
-            || ONION.zone_of(&name)
+            || is_onion(&name)
                 && name
                     .trim_to(2)
                     .iter()
@@ -636,7 +636,7 @@ where
     ) -> Self {
         let name = names
             .pop()
-            .ok_or(NetError::Message("can not lookup for no names"));
+            .ok_or_else(|| NetError::from("can not lookup for no names"));
 
         let query = match name {
             Ok(name) => {
@@ -1115,7 +1115,7 @@ pub(crate) mod testing {
         let mut iter = response.iter();
         assert_eq!(
             iter.next().expect("no AAAA"),
-            IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1,))
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
         );
     }
 
@@ -1191,11 +1191,10 @@ pub(crate) mod testing {
 #[allow(clippy::extra_unused_type_parameters)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};
-    use std::sync::Mutex;
 
-    use futures_util::stream::once;
-    use futures_util::{Stream, future};
     use test_support::subscribe;
+    #[cfg(feature = "__dnssec")]
+    use test_support::{MockNetworkHandler, MockProvider, MockRecord};
 
     #[cfg(all(unix, feature = "system-config"))]
     use super::testing::hosts_lookup_test;
@@ -1210,10 +1209,14 @@ mod tests {
     #[cfg(feature = "__dnssec")]
     use super::testing::{sec_lookup_fails_test, sec_lookup_test};
     use super::*;
+    #[cfg(feature = "__dnssec")]
+    use crate::config::ServerGroup;
     use crate::config::{CLOUDFLARE, GOOGLE, ResolverConfig, ResolverOpts};
+    use crate::lookup_ip::tests::{empty, error, mock, v4_message};
     use crate::net::DnsError;
-    use crate::proto::op::{DnsRequest, DnsResponse, Message};
-    use crate::proto::rr::rdata::A;
+    use crate::proto::op::DnsRequest;
+    #[cfg(feature = "__dnssec")]
+    use crate::proto::dnssec::{SigningKey, crypto::Ed25519SigningKey};
 
     fn is_send_t<T: Send>() -> bool {
         true
@@ -1611,49 +1614,74 @@ mod tests {
             .await
     }
 
-    #[derive(Clone)]
-    struct MockDnsHandle {
-        messages: Arc<Mutex<Vec<Result<DnsResponse, NetError>>>>,
-    }
+    #[cfg(feature = "__dnssec")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_dnssec_validation_bogus_fails() {
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                subscribe();
 
-    impl DnsHandle for MockDnsHandle {
-        type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, NetError>>>>;
-        type Runtime = TokioRuntimeProvider;
+                let mut trust_anchors = TrustAnchors::empty();
+                let private_key =
+                    Ed25519SigningKey::from_pkcs8(&Ed25519SigningKey::generate_pkcs8().unwrap()).unwrap();
+                let public_key = private_key.to_public_key().unwrap();
+                trust_anchors.insert(&public_key, Name::root().into());
 
-        fn send(&self, _: DnsRequest) -> Self::Response {
-            Box::pin(once(future::ready(
-                self.messages.lock().unwrap().pop().unwrap_or_else(empty),
-            )))
-        }
-    }
+                let resolver_ip = Ipv4Addr::new(203, 0, 113, 1).into();
+                let query_name = Name::parse("www.hickory-dns.testing.", None).unwrap();
+                let zone_name = Name::parse("hickory-dns.testing.", None).unwrap();
+                let mname = Name::parse("ns.testing.", None).unwrap();
+                let rname = Name::parse("admin.hickory-dns.testing.", None).unwrap();
+                let tld_name = Name::parse("testing.", None).unwrap();
 
-    fn v4_message() -> Result<DnsResponse, NetError> {
-        let mut message = Message::query();
-        message.add_query(Query::new(Name::root(), RecordType::A));
-        message.insert_answers(vec![Record::from_rdata(
-            Name::root(),
-            86400,
-            RData::A(A::new(127, 0, 0, 1)),
-        )]);
+                let mock_records = vec![
+                    // Positive response for A query.
+                    MockRecord::a(
+                        resolver_ip,
+                        &query_name,
+                        Ipv4Addr::new(203, 0, 113, 2).into(),
+                    ),
+                    // Negative response for AAAA query.
+                    MockRecord::soa(resolver_ip, &zone_name, &mname, &rname)
+                        .with_query_name(&query_name)
+                        .with_query_type(RecordType::AAAA),
+                    // Negative response when checking for zone cut at QNAME.
+                    MockRecord::soa(resolver_ip, &zone_name, &mname, &rname)
+                        .with_query_name(&query_name)
+                        .with_query_type(RecordType::NS),
+                    // Return NS RRset when checking for zone cut.
+                    MockRecord::ns(resolver_ip, &zone_name, &mname),
+                    MockRecord::ns(resolver_ip, &tld_name, &mname),
+                    // Negative response when querying any DS RRset. This should cause DNSSEC validation to
+                    // fail. (Plus, synthesizing records would be hard without moving tests to the
+                    // hickory-integration crate.)
+                    MockRecord::soa(resolver_ip, &tld_name, &mname, &rname)
+                        .with_query_name(&zone_name)
+                        .with_query_type(RecordType::DS),
+                    MockRecord::soa(resolver_ip, &Name::root(), &mname, &rname)
+                        .with_query_name(&tld_name)
+                        .with_query_type(RecordType::DS),
+                ];
+                let handler = MockNetworkHandler::new(mock_records);
+                let provider = MockProvider::new(handler);
 
-        let resp = DnsResponse::from_message(message.into_response()).unwrap();
-        assert!(resp.contains_answer());
-        Ok(resp)
-    }
+                let server_group = ServerGroup {
+                    ips: &[resolver_ip],
+                    server_name: "ns.testing",
+                    path: "/dns-query",
+                };
+                let resolver_config = ResolverConfig::udp_and_tcp(&server_group);
+                let resolver = Resolver::builder_with_config(resolver_config, provider)
+                    .with_trust_anchor(Arc::new(trust_anchors))
+                    .build()
+                    .unwrap();
 
-    fn empty() -> Result<DnsResponse, NetError> {
-        Ok(DnsResponse::from_message(Message::query().into_response()).unwrap())
-    }
-
-    fn error() -> Result<DnsResponse, NetError> {
-        Err(NetError::from(std::io::Error::from(
-            std::io::ErrorKind::Other,
-        )))
-    }
-
-    fn mock(messages: Vec<Result<DnsResponse, NetError>>) -> MockDnsHandle {
-        MockDnsHandle {
-            messages: Arc::new(Mutex::new(messages)),
-        }
+                let error = resolver.lookup_ip(query_name).await.unwrap_err();
+                assert!(
+                    error.to_string().contains("DNSSEC validation failed"),
+                    "{error}"
+                );
+            })
+            .await
     }
 }

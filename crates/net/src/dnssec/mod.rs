@@ -17,7 +17,8 @@ use core::{
     time::Duration,
 };
 use std::{
-    collections::{HashMap, HashSet, hash_map::DefaultHasher},
+    collections::{HashMap, hash_map::DefaultHasher},
+    ops::{Deref, DerefMut},
     sync::Arc,
     time::Instant,
 };
@@ -40,7 +41,9 @@ use crate::{
         op::{
             DnsRequest, DnsRequestOptions, DnsResponse, Edns, Message, OpCode, Query, ResponseCode,
         },
-        rr::{Name, RData, Record, RecordRef, RecordSet, RecordSetParts, RecordType, SerialNumber},
+        rr::{
+            DNSClass, LowerName, Name, RData, Record, RecordRef, RecordType, RrKey, SerialNumber,
+        },
     },
     runtime::{RuntimeProvider, Time},
     xfer::{FirstAnswer, dns_handle::DnsHandle},
@@ -50,7 +53,10 @@ mod error;
 pub use error::{ProofError, ProofErrorKind};
 
 mod nsec3;
-use nsec3::verify_nsec3;
+use nsec3::{verify_nsec3, verify_nsec3_insecure_delegation};
+
+#[cfg(all(test, feature = "tokio"))]
+mod handle_tests;
 
 /// Performs DNSSEC validation of all DNS responses from the wrapped DnsHandle
 ///
@@ -167,6 +173,7 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
             // DNSSEC handler chain can validate negative responses.
             Err(NetError::Dns(DnsError::NoRecordsFound(NoRecords {
                 query,
+                soa,
                 authorities,
                 response_code,
                 ..
@@ -182,6 +189,16 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
                     }
                 }
 
+                // Make sure we preserve the SOA record. It is not obvious whether we need this;
+                // most callers should preserve it, but not every caller might.
+                // TODO: be more principled about how this is handled.
+                if let Some(soa) = soa {
+                    let soa = soa.into_record_of_rdata();
+                    if !msg.authorities.iter().any(|r| r == &soa) {
+                        msg.add_authority(soa);
+                    }
+                }
+
                 match DnsResponse::from_message(msg.into_response()) {
                     Ok(response) => response,
                     Err(err) => {
@@ -194,20 +211,51 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
             Err(err) => return Err(err),
         };
 
+        // Reject foreign-class records in answers/authorities/additionals.
+        // We only issue IN-class queries.
+        for record in message
+            .answers
+            .iter()
+            .chain(message.authorities.iter())
+            .chain(message.additionals.iter())
+        {
+            if record.dns_class == query.query_class {
+                continue;
+            }
+            error!(
+                %query,
+                record_name = %record.name,
+                record_class = %record.dns_class,
+                record_type = %record.record_type(),
+                "rejecting response: record class does not match query class",
+            );
+            return Err(NetError::ForeignClassRecord {
+                record_name: record.name.clone(),
+                record_class: record.dns_class,
+                record_type: record.record_type(),
+            });
+        }
+
         debug!(
             "validating message_response: {}, with {} trust_anchors",
             message.id,
             self.trust_anchor.len(),
         );
 
-        // use the same current time value for all rrsig + rrset pairs.
+        // Use the same current time value for all rrsig + rrset pairs.
         let current_time = <H::Runtime as RuntimeProvider>::Timer::current_time() as u32;
 
-        // group the record sets by name and type
-        //  each rrset type needs to validated independently
-        let answers = mem::take(&mut message.answers);
-        let authorities = mem::take(&mut message.authorities);
-        let additionals = mem::take(&mut message.additionals);
+        // Group the record sets by name and type.
+        // Each rrset type needs to validated independently.
+        let Message {
+            answers,
+            authorities,
+            additionals,
+            ..
+        } = &mut *message;
+        let answers = RrsetMap::new(answers);
+        let authorities = RrsetMap::new(authorities);
+        let additionals = RrsetMap::new(additionals);
 
         let answers = self
             .verify_rrsets(&query, answers, options, current_time)
@@ -215,28 +263,26 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
         let authorities = self
             .verify_rrsets(&query, authorities, options, current_time)
             .await;
-        let additionals = self
-            .verify_rrsets(&query, additionals, options, current_time)
+        self.verify_rrsets(&query, additionals, options, current_time)
             .await;
 
         // If we have any wildcard records, they must be validated with covering
         // NSEC/NSEC3 records.  RFC 4035 5.3.4, 5.4, and RFC 5155 7.2.6.
-        let must_validate_nsec = answers.iter().any(|rr| match &rr.data {
-            RData::DNSSEC(DNSSECRData::RRSIG(rrsig)) => {
-                rrsig.input().num_labels < rr.name.num_labels()
+        let must_validate_nsec = answers.iter().any(|(_, rrset)| match rrset.outcome {
+            RrsigVerificationOutcome::Secure { owner, rrsig } => {
+                rrsig.input().num_labels < owner.num_labels()
             }
-            _ => false,
+            // If the zone is insecure, we don't need to finish validation of wildcard expansion. If
+            // the RRset's signature is bogus, we likewise don't need to further check the wildcard
+            // expansion proof.
+            RrsigVerificationOutcome::Insecure | RrsigVerificationOutcome::Bogus => false,
         });
 
-        message.insert_answers(answers);
-        message.insert_authorities(authorities);
-        message.insert_additionals(additionals);
-
-        if !message.authorities.is_empty()
-            && message
-                .authorities
-                .iter()
-                .all(|x| x.proof == Proof::Insecure)
+        if !authorities.is_empty()
+            && authorities.iter().all(|(_, rrset)| {
+                rrset.records.iter().all(|x| x.proof == Proof::Insecure)
+                    && rrset.signatures.iter().all(|x| x.proof == Proof::Insecure)
+            })
         {
             return Ok(message);
         }
@@ -245,11 +291,7 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
             .authorities
             .iter()
             .filter_map(|rr| {
-                if message
-                    .authorities
-                    .iter()
-                    .any(|r| r.name == rr.name && r.proof == Proof::Secure)
-                {
+                if rr.proof == Proof::Secure {
                     match &rr.data {
                         RData::DNSSEC(DNSSECRData::NSEC3(nsec3)) => Some((&rr.name, nsec3)),
                         _ => None,
@@ -264,11 +306,7 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
             .authorities
             .iter()
             .filter_map(|rr| {
-                if message
-                    .authorities
-                    .iter()
-                    .any(|r| r.name == rr.name && r.proof == Proof::Secure)
-                {
+                if rr.proof == Proof::Secure {
                     match &rr.data {
                         RData::DNSSEC(DNSSECRData::NSEC(nsec)) => Some((&rr.name, nsec)),
                         _ => None,
@@ -310,8 +348,13 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
                 Proof::Bogus
             }
             (false, false, false) => {
-                // Return Ok if there were no NSEC/NSEC3 records and no wildcard RRSIGs.
-                if !message.answers.is_empty() {
+                // Return Ok if this is a valid positive response with no NSEC/NSEC3 records and no
+                // wildcard RRSIGs.
+                if message
+                    .answers
+                    .iter()
+                    .any(|record| query.matches_record(record))
+                {
                     return Ok(message);
                 }
 
@@ -358,82 +401,57 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
         Ok(message)
     }
 
-    /// This pulls all answers returned in a Message response and returns a future which will
-    ///  validate all of them.
-    async fn verify_rrsets(
+    /// Validates signatures over record sets.
+    async fn verify_rrsets<'a>(
         &self,
         query: &Query,
-        records: Vec<Record>,
+        rrsets: RrsetMap<'a>,
         options: DnsRequestOptions,
         current_time: u32,
-    ) -> Vec<Record> {
-        let mut rrset_types: HashSet<(Name, RecordType)> = HashSet::new();
+    ) -> VerifiedRrsetMap<'a> {
+        // There were no records to verify.
+        if rrsets.is_empty() {
+            return VerifiedRrsetMap(HashMap::new());
+        }
 
-        for rrset in records
-            .iter()
-            .filter(|rr| {
-                rr.record_type() != RecordType::RRSIG &&
-                // if we are at a depth greater than 1, we are only interested in proving evaluation chains
-                //   this means that only DNSKEY, DS, NSEC, and NSEC3 are interesting at that point.
-                //   this protects against looping over things like NS records and DNSKEYs in responses.
+        let mut map = HashMap::with_capacity(rrsets.len());
+        for (key, rrset) in rrsets.0.into_iter() {
+            let name = &key.name;
+            let record_type = key.record_type;
+
+            if self.request_depth > 1
+                && !matches!(
+                    key.record_type,
+                    RecordType::DNSKEY
+                        | RecordType::DS
+                        | RecordType::NSEC
+                        | RecordType::NSEC3
+                        | RecordType::SOA
+                )
+            {
+                // If we are at a depth greater than 1, we are only interested in proving evaluation chains.
+                // This means that only DNSKEY, DS, NSEC, NSEC3, and SOA are interesting at that point.
+                // This protects against looping over things like NS records and DNSKEYs in responses.
                 // TODO: is there a cleaner way to prevent cycles in the evaluations?
-                (self.request_depth <= 1 || matches!(
-                    rr.record_type(),
-                    RecordType::DNSKEY | RecordType::DS | RecordType::NSEC | RecordType::NSEC3,
-                ))
-            })
-            .map(|rr| (rr.name.clone(), rr.record_type()))
-        {
-            rrset_types.insert(rrset);
-        }
+                continue;
+            }
 
-        // there were no records to verify
-        if rrset_types.is_empty() {
-            return records;
-        }
-
-        // Records for return, eventually, all records will be returned in here
-        let mut return_records = Vec::with_capacity(records.len());
-
-        // Removing the RRSIGs from the original records, the rest of the records will be mutable to remove those evaluated
-        //    and the remainder after all evalutions will be returned.
-        let (mut rrsigs, mut records) = records
-            .into_iter()
-            .partition::<Vec<_>, _>(|r| r.record_type().is_rrsig());
-
-        for (name, record_type) in rrset_types {
-            // collect all the rrsets to verify
-            let current_rrset;
-            (current_rrset, records) = records
-                .into_iter()
-                .partition::<Vec<_>, _>(|rr| rr.record_type() == record_type && rr.name == name);
-
-            let current_rrsigs;
-            (current_rrsigs, rrsigs) = rrsigs.into_iter().partition::<Vec<_>, _>(|rr| {
-                rr.try_borrow::<RRSIG>()
-                    .map(|rr| rr.name() == &name && rr.data().input().type_covered == record_type)
-                    .unwrap_or_default()
-            });
-
-            let mut rrset = RecordSet::new(name.clone(), record_type, 0);
-            rrset.set_records(current_rrset);
-            rrset.set_rrsigs(current_rrsigs);
-
-            // TODO: support non-IN classes?
             debug!(
                 "verifying: {name} record_type: {record_type}, rrsigs: {rrsig_len}",
-                rrsig_len = rrsigs.len()
+                rrsig_len = rrset.signatures.len()
             );
 
             // verify this rrset
             let context = RrsetVerificationContext {
                 query,
+                key: &key,
                 rrset: &rrset,
                 options,
                 current_time,
             };
-            let key = context.key();
-            let proof = match self.validation_cache.get(&key, &context) {
+
+            let cache_key = context.key();
+            let result = match self.validation_cache.get(&cache_key, &context) {
                 Some(cached) => cached,
                 None => {
                     // Generally, the RRSET will be validated by `verify_default_rrset()`. There are additional
@@ -442,7 +460,7 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
                     //  validated to prove it's correctness. There is a special case for DNSKEY, where if the RRSET
                     //  is unsigned, `rrsigs` is empty, then an immediate `verify_dnskey_rrset()` is triggered. In
                     //  this case, it's possible the DNSKEY is a trust_anchor and is not self-signed.
-                    let proof = match context.rrset.record_type() {
+                    let proof = match context.key.record_type {
                         RecordType::DNSKEY => self.verify_dnskey_rrset(&context).await,
                         _ => self.verify_default_rrset(&context).await,
                     };
@@ -453,7 +471,8 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
                             debug!("not caching DNSSEC validation with ProofErrorKind::Net")
                         }
                         _ => {
-                            self.validation_cache.insert(proof.clone(), key, &context);
+                            self.validation_cache
+                                .insert(proof.clone(), cache_key, &context);
                         }
                     }
 
@@ -461,73 +480,11 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
                 }
             };
 
-            let proof = match proof {
-                Ok(proof) => {
-                    debug!("verified: {name} record_type: {record_type}",);
-                    proof
-                }
-                Err(err) => {
-                    match err.kind() {
-                        ProofErrorKind::DsResponseInsecure { .. } => {
-                            debug!("verified insecure {name}/{record_type}")
-                        }
-                        kind => {
-                            debug!("failed to verify: {name} record_type: {record_type}: {kind}")
-                        }
-                    }
-                    RrsetProof {
-                        proof: err.proof,
-                        adjusted_ttl: None,
-                        rrsig_index: None,
-                    }
-                }
-            };
-
-            let RrsetProof {
-                proof,
-                adjusted_ttl,
-                rrsig_index: rrsig_idx,
-            } = proof;
-
-            let RecordSetParts {
-                records: current_rrset,
-                rrsigs: current_rrsigs,
-                ..
-            } = rrset.into_parts();
-
-            for mut record in current_rrset {
-                record.proof = proof;
-                if let (Proof::Secure, Some(ttl)) = (proof, adjusted_ttl) {
-                    record.ttl = ttl;
-                }
-
-                return_records.push(record);
-            }
-
-            // only mark the RRSIG used for the proof
-            let mut current_rrsigs = current_rrsigs;
-            if let Some(rrsig_idx) = rrsig_idx {
-                if let Some(rrsig) = current_rrsigs.get_mut(rrsig_idx) {
-                    rrsig.proof = proof;
-                    if let (Proof::Secure, Some(ttl)) = (proof, adjusted_ttl) {
-                        rrsig.ttl = ttl;
-                    }
-                } else {
-                    warn!(
-                        "bad rrsig index {rrsig_idx} rrsigs.len = {}",
-                        current_rrsigs.len()
-                    );
-                }
-            }
-
-            // push all the RRSIGs back to the return
-            return_records.extend(current_rrsigs);
+            let verified = VerifiedRrset::update_rrset(result, name, record_type, rrset);
+            map.insert(key, verified);
         }
 
-        // Add back all the RRSIGs and any records that were not verified
-        return_records.extend(rrsigs);
-        return_records.extend(records);
-        return_records
+        VerifiedRrsetMap(map)
     }
 
     /// DNSKEY-specific verification
@@ -552,47 +509,47 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
         context: &RrsetVerificationContext<'_>,
     ) -> Result<RrsetProof, ProofError> {
         let RrsetVerificationContext {
+            key,
             rrset,
             current_time,
             options,
             ..
-        } = context;
+        } = *context;
 
         // Ensure that this method is not misused
-        if RecordType::DNSKEY != rrset.record_type() {
+        if RecordType::DNSKEY != key.record_type {
             panic!("All other RRSETs must use verify_default_rrset");
         }
 
         debug!(
-            rrset_name = ?rrset.name(),
-            rrset_type = ?rrset.record_type(),
+            rrset_name = ?key.name,
+            rrset_type = ?key.record_type,
             "validating rrset with dnskeys",
         );
 
-        let mut dnskey_proofs =
-            Vec::<(Proof, Option<u32>, Option<usize>)>::with_capacity(rrset.records_count());
-        dnskey_proofs.resize(rrset.records_count(), (Proof::Bogus, None, None));
+        let mut dnskey_proofs: Vec<(Proof, Option<u32>, Option<usize>)> =
+            vec![(Proof::Bogus, None, None); rrset.records.len()];
 
-        // check if the DNSKEYs are in the root store
-        for (r, proof) in rrset.records(false).zip(dnskey_proofs.iter_mut()) {
+        // Check if the DNSKEYs are in the trust anchors.
+        for (r, proof) in rrset.records.iter().zip(dnskey_proofs.iter_mut()) {
             let Some(dnskey) = r.try_borrow::<DNSKEY>() else {
                 continue;
             };
 
-            proof.0 = self.is_dnskey_in_root_store(&dnskey);
+            proof.0 = self.is_dnskey_in_root_store(&dnskey, &key.name);
         }
 
-        // if not all of the DNSKEYs are in the root store, then we need to look for DS records to verify
-        let ds_records =
-            if !dnskey_proofs.iter().all(|p| p.0.is_secure()) && !rrset.name().is_root() {
-                // Need to get DS records for each DNSKEY.
-                // Every DNSKEY other than the root zone's keys may have a corresponding DS record.
-                self.fetch_ds_records(rrset.name().clone(), *options)
-                    .await?
-            } else {
-                debug!("ignoring DS lookup for root zone or registered keys");
-                Vec::default()
-            };
+        // If not all DNSKEYs are trust anchors, and this isn't the root DNSKEY RRset, then we
+        // should look for DS records to possibly verify more keys.
+        let ds_records = if !dnskey_proofs.iter().all(|p| p.0.is_secure()) && !key.name.is_root() {
+            // Need to get DS records for each DNSKEY.
+            // Every DNSKEY other than the root zone's keys may have a corresponding DS record.
+            self.fetch_ds_records(Name::from(&key.name), options)
+                .await?
+        } else {
+            debug!("ignoring DS lookup for root zone or registered keys");
+            Vec::default()
+        };
 
         // if the DS records are not empty and they also have no supported algorithms, then this is INSECURE
         // for secure DS records the BOGUS check happens after DNSKEYs are evaluated against the DS
@@ -613,7 +570,7 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
         }
 
         // verify all dnskeys individually against the DS records
-        for (r, proof) in rrset.records(false).zip(dnskey_proofs.iter_mut()) {
+        for (r, proof) in rrset.records.iter().zip(dnskey_proofs.iter_mut()) {
             let Some(dnskey) = r.try_borrow() else {
                 continue;
             };
@@ -631,7 +588,7 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
 
         // There may have been a key-signing key for the zone,
         //   we need to verify all the other DNSKEYS in the zone against it (i.e. the rrset)
-        for (i, rrsig) in rrset.rrsigs().iter().enumerate() {
+        for (i, rrsig) in rrset.signatures.iter().enumerate() {
             // These should all match, but double checking...
             let Some(rrsig) = rrsig.try_borrow::<RRSIG>() else {
                 continue;
@@ -639,17 +596,18 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
             let signer_name = &rrsig.data().input().signer_name;
 
             let rrset_proof = rrset
-                .records(false)
+                .records
+                .iter()
                 .zip(dnskey_proofs.iter())
                 .filter(|(_, (proof, ..))| proof.is_secure())
                 .filter(|(r, _)| &r.name == signer_name)
                 .filter_map(|(r, (proof, ..))| {
-                    RecordRef::<'_, DNSKEY>::try_from(r)
+                    RecordRef::<'_, DNSKEY>::try_from(&**r)
                         .ok()
                         .map(|r| (r, proof))
                 })
                 .find_map(|(dnskey, proof)| {
-                    verify_rrset_with_dnskey(dnskey, *proof, &rrsig, rrset, *current_time).ok()
+                    verify_rrset_with_dnskey(dnskey, *proof, &rrsig, key, rrset, current_time).ok()
                 });
 
             if let Some(rrset_proof) = rrset_proof {
@@ -674,14 +632,14 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
         if !ds_records.is_empty() {
             // there were DS records, but no DNSKEYs, we're in a bogus state
             trace!(
-                rrset_name = ?rrset.name(),
+                rrset_name = ?key.name,
                 ?ds_records,
                 "bogus validation: missing dnskeys, but have ds records",
             );
             return Err(ProofError::new(
                 Proof::Bogus,
                 ProofErrorKind::DsRecordsButNoDnskey {
-                    name: rrset.name().clone(),
+                    name: Name::from(&key.name),
                 },
             ));
         }
@@ -689,11 +647,11 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
         // There were DS records or RRSIGs, but none of the signatures could be validated, so we're in a
         // bogus state. If there was no DS record, it should have gotten an NSEC upstream, and returned
         // early above.
-        trace!(rrset_name = ?rrset.name(), "no dnskey found");
+        trace!(rrset_name = ?key.name, "no dnskey found");
         Err(ProofError::new(
             Proof::Bogus,
             ProofErrorKind::DnskeyNotFound {
-                name: rrset.name().clone(),
+                name: Name::from(&key.name),
             },
         ))
     }
@@ -756,74 +714,184 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
         zone: Name,
         options: DnsRequestOptions,
     ) -> Result<Vec<Record<DS>>, ProofError> {
-        match self
+        let mut response = match self
             .lookup(Query::new(zone.clone(), RecordType::DS), options)
             .first_answer()
             .await
         {
-            Ok(mut ds_message)
-                if ds_message
-                    .answers
-                    .iter()
-                    .filter(|r| r.record_type() == RecordType::DS)
-                    .any(|r| r.proof.is_secure()) =>
-            {
-                // This is a secure DS RRset.
-                let all_records = mem::take(&mut ds_message.answers)
-                    .into_iter()
-                    .filter_map(|r| {
-                        r.map(|data| match data {
-                            RData::DNSSEC(DNSSECRData::DS(ds)) => Some(ds),
-                            _ => None,
-                        })
-                    });
-
-                let mut supported_records = vec![];
-                let mut all_unknown = None;
-                for record in all_records {
-                    // A chain can be either SECURE or INSECURE, but we should not trust BOGUS or other
-                    // records.
-                    if (!record.data.algorithm().is_supported()
-                        || !record.data.digest_type().is_supported())
-                        && (record.proof.is_secure() || record.proof.is_insecure())
-                    {
-                        all_unknown.get_or_insert(true);
-                        continue;
-                    }
-                    all_unknown = Some(false);
-
-                    supported_records.push(record);
-                }
-
-                if all_unknown.unwrap_or(false) {
-                    return Err(ProofError::new(
-                        Proof::Insecure,
-                        ProofErrorKind::UnknownKeyAlgorithm,
-                    ));
-                } else if !supported_records.is_empty() {
-                    return Ok(supported_records);
-                }
+            Ok(response) => response,
+            Err(net) => {
+                return Err(ProofError::new(
+                    Proof::Bogus,
+                    ProofErrorKind::Net {
+                        query: Query::new(zone.clone(), RecordType::DS),
+                        net,
+                    },
+                ));
             }
-            Ok(response) => {
-                if !response
-                    .answers
-                    .iter()
-                    .any(|r| r.record_type() == RecordType::DS)
+        };
+
+        if response
+            .answers
+            .iter()
+            .filter(|r| r.record_type() == RecordType::DS)
+            .any(|r| r.proof.is_secure())
+        {
+            // This is a secure DS RRset.
+            let all_records = mem::take(&mut response.answers)
+                .into_iter()
+                .filter_map(|r| {
+                    r.map(|data| match data {
+                        RData::DNSSEC(DNSSECRData::DS(ds)) => Some(ds),
+                        _ => None,
+                    })
+                });
+
+            let mut supported_records = vec![];
+            let mut all_unknown = None;
+            for record in all_records {
+                // A chain can be either SECURE or INSECURE, but we should not trust BOGUS or other
+                // records.
+                if (!record.data.algorithm().is_supported()
+                    || !record.data.digest_type().is_supported())
+                    && (record.proof.is_secure() || record.proof.is_insecure())
                 {
-                    debug!(
-                        %zone,
-                        "marking zone as insecure based on secure NSEC/NSEC3 proof or insecure parent zone",
-                    );
-                    return Err(ProofError::new(
-                        Proof::Insecure,
-                        ProofErrorKind::DsResponseInsecure { name: zone },
-                    ));
+                    all_unknown.get_or_insert(true);
+                    continue;
                 }
+                all_unknown = Some(false);
+
+                supported_records.push(record);
             }
-            Err(_) => {}
+
+            return if all_unknown.unwrap_or(false) {
+                Err(ProofError::new(
+                    Proof::Insecure,
+                    ProofErrorKind::UnknownKeyAlgorithm,
+                ))
+            } else if !supported_records.is_empty() {
+                Ok(supported_records)
+            } else {
+                Err(ProofError::ds_should_exist(zone))
+            };
         }
 
-        Err(ProofError::ds_should_exist(zone))
+        if response
+            .answers
+            .iter()
+            .any(|r| r.record_type() == RecordType::DS)
+        {
+            return Err(ProofError::ds_should_exist(zone));
+        }
+
+        // Per RFC 6840 section 4.4, beyond checking the proof of nonexistence of a DS
+        // record at this name, we also need to check for proof that there is an NS
+        // record, or could be an NS record, at this name.
+
+        // Case 1: Matching NSEC record exists that proves NS is present and DS is not
+        // present. This is definitively an insecure delegation.
+        if response.authorities.iter().any(|record| {
+            if record.proof != Proof::Secure {
+                return false;
+            }
+            let RData::DNSSEC(DNSSECRData::NSEC(nsec)) = &record.data else {
+                return false;
+            };
+            record.name == zone
+                && nsec.type_set().contains(RecordType::NS)
+                && !nsec.type_set().contains(RecordType::DS)
+                && !nsec.type_set().contains(RecordType::SOA)
+        }) {
+            debug!(
+                %zone,
+                "marking zone as insecure based on secure NSEC proof",
+            );
+            return Err(ProofError::new(
+                Proof::Insecure,
+                ProofErrorKind::DsResponseInsecure { name: zone },
+            ));
+        }
+
+        // Gather NSEC3 records.
+        let nsec3s = response
+            .authorities
+            .iter()
+            .filter_map(|record| {
+                if record.proof != Proof::Secure {
+                    return None;
+                }
+
+                let RData::DNSSEC(DNSSECRData::NSEC3(nsec3)) = &record.data else {
+                    return None;
+                };
+
+                Some((&record.name, nsec3))
+            })
+            .collect::<Vec<_>>();
+
+        // Case 2: Matching NSEC3 record exists that proves NS is present and DS is not
+        // present. This is definitively an insecure delegation.
+        //
+        // Case 3: There is an NSEC3 record that covers the name and has the opt-out bit
+        // set. There could be an insecure delegation at this name, but there is no way
+        // to know for certain due to the use of the opt-out flag.
+        if !nsec3s.is_empty() && verify_nsec3_insecure_delegation(&zone, &nsec3s) {
+            debug!(
+                %zone,
+                "marking zone as insecure based on secure NSEC3 proof",
+            );
+            return Err(ProofError::new(
+                Proof::Insecure,
+                ProofErrorKind::DsResponseInsecure { name: zone },
+            ));
+        }
+
+        // Case 4: There is an insecure delegation further up the tree.
+        //
+        // We check that parent zone is insecure by looking for at least one `Proof::Insecure`
+        // attached to a record with name that is at or above the child zone. Most servers
+        // will include an SOA record in NODATA responses, so we should see an insecure
+        // proof on at least that record.
+        if response
+            .all_sections()
+            .any(|r| r.name.zone_of(&zone) && r.proof == Proof::Insecure)
+        {
+            debug!(
+                %zone,
+                "marking zone as insecure based on insecure parent zone",
+            );
+            return Err(ProofError::new(
+                Proof::Insecure,
+                ProofErrorKind::DsResponseInsecure { name: zone },
+            ));
+        }
+
+        // Case 5: The response does not contain any records that could carry an
+        // insecure proof (some servers return an empty authority section for DS
+        // queries in insecure zones). Check whether the parent zone is insecure
+        // directly instead.
+        match Box::pin(self.find_ds_records(zone.base_name(), options)).await {
+            Err(err) if err.proof == Proof::Insecure => {
+                debug!(
+                    %zone,
+                    "marking zone as insecure based on insecure parent zone lookup",
+                );
+                return Err(ProofError::new(
+                    Proof::Insecure,
+                    ProofErrorKind::DsResponseInsecure { name: zone },
+                ));
+            }
+            Ok(()) | Err(_) => {}
+        }
+
+        debug!(
+            %zone,
+            "could not prove insecure delegation",
+        );
+        Err(ProofError::new(
+            Proof::Bogus,
+            ProofErrorKind::DsRecordShouldExist { name: zone },
+        ))
     }
 
     /// Verifies that the key is a trust anchor.
@@ -831,12 +899,12 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
     /// # Returns
     ///
     /// Proof::Secure if registered in the root store, Proof::Bogus if not
-    fn is_dnskey_in_root_store(&self, rr: &RecordRef<'_, DNSKEY>) -> Proof {
+    fn is_dnskey_in_root_store(&self, rr: &RecordRef<'_, DNSKEY>, name: &LowerName) -> Proof {
         let dns_key = rr.data();
         let pub_key = dns_key.public_key();
 
         // Checks to see if the key is valid against the registered root certificates
-        if self.trust_anchor.contains(pub_key) {
+        if self.trust_anchor.contains(pub_key, name) {
             debug!(
                 "validated dnskey with trust_anchor: {}, {dns_key}",
                 rr.name(),
@@ -869,45 +937,59 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
     ) -> Result<RrsetProof, ProofError> {
         let RrsetVerificationContext {
             query: original_query,
+            key,
             rrset,
             current_time,
             options,
-        } = context;
+        } = *context;
 
         // Ensure that this method is not misused
-        if RecordType::DNSKEY == rrset.record_type() {
+        if RecordType::DNSKEY == key.record_type {
             panic!("DNSKEYs must be validated with verify_dnskey_rrset");
         }
 
-        if rrset.rrsigs().is_empty() {
+        if rrset.signatures.is_empty() {
             // Decide if we're:
             //    1) "insecure", the zone has a valid NSEC for the DS record in the parent zone
             //    2) "bogus", the parent zone has a valid DS record, but the child zone didn't have the RRSIGs/DNSKEYs
             //       or the parent zone has a DS record without covering RRSIG records.
-            if rrset.record_type() != RecordType::DS {
-                let mut search_name = rrset.name().clone();
-                if rrset.record_type() == RecordType::NSEC3 {
+            if key.record_type != RecordType::DS {
+                let mut search_name = Name::from(&key.name);
+                if key.record_type == RecordType::NSEC3 {
                     // No need to look for a zone cut at an NSEC3 owner name. Look at its parent
                     // instead, which ought to be a zone apex.
                     search_name = search_name.base_name();
                 }
 
-                self.find_ds_records(search_name, *options).await?; // insecure will return early here
+                // If this is the response to a DS query and the unsigned record is at or below
+                // the queried name, searching for DS records from `search_name` would find the
+                // same zone cut and issue the same DS query again, recursing until the maximum
+                // request depth is exceeded. This happens with servers that answer DS queries
+                // from the child zone, returning the child zone's SOA record instead of the
+                // parent's. The only thing such a record can tell us is whether the parent zone
+                // is insecure, so start the search at the parent of the queried name instead.
+                if original_query.query_type == RecordType::DS
+                    && original_query.name.zone_of(&search_name)
+                {
+                    search_name = original_query.name.base_name();
+                }
+
+                self.find_ds_records(search_name, options).await?; // insecure will return early here
             }
 
             return Err(ProofError::new(
                 Proof::Bogus,
                 ProofErrorKind::RrsigsNotPresent {
-                    name: rrset.name().clone(),
-                    record_type: rrset.record_type(),
+                    name: Name::from(&key.name),
+                    record_type: key.record_type,
                 },
             ));
         }
 
         // the record set is going to be shared across a bunch of futures, Arc for that.
         trace!(
-            rrset_name = ?rrset.name(),
-            rrset_type = ?rrset.record_type(),
+            rrset_name = ?key.name,
+            rrset_type = ?key.record_type,
             "default rrset validation",
         );
 
@@ -921,20 +1003,34 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
         //        dns over TLS will mitigate this.
         //  TODO: strip RRSIGS to accepted algorithms and make algorithms configurable.
         let verifications = rrset
-            .rrsigs()
+            .signatures
             .iter()
             .enumerate()
             .filter_map(|(i, rrsig)| {
                 let rrsig = rrsig.try_borrow::<RRSIG>()?;
-                let query =
-                    Query::new(rrsig.data().input().signer_name.clone(), RecordType::DNSKEY);
-
                 if i > MAX_RRSIGS_PER_RRSET {
-                    warn!("too many ({i}) RRSIGs for rrset {rrset:?}; skipping");
+                    warn!(
+                        rrset_name = ?key.name,
+                        rrset_type = ?key.record_type,
+                        count = rrset.signatures.len(),
+                        "too many RRSIGs for rrset; skipping"
+                    );
                     return None;
                 }
 
-                // TODO: Should this sig.signer_name should be confirmed to be in the same zone as the rrsigs and rrset?
+                // RFC 4035 §5.3.1: signer must be an ancestor of (or equal to) the RRset owner
+                if !rrsig.data().input().signer_name.zone_of(&key.name) {
+                    warn!(
+                        signer_name = %rrsig.data().input().signer_name,
+                        rrset_name = %key.name,
+                        "RRSIG signer name is not in the same zone as the RRset; skipping",
+                    );
+                    return None;
+                }
+
+                let query =
+                    Query::new(rrsig.data().input().signer_name.clone(), RecordType::DNSKEY);
+
                 // Break verification cycle
                 if query.name == original_query.name
                     && query.query_type == original_query.query_type
@@ -950,18 +1046,32 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
                 }
 
                 Some(
-                    self.lookup(query.clone(), *options)
+                    self.lookup(query.clone(), options)
                         .first_answer()
                         .map(move |result| match result {
                             Ok(message) => {
-                                Ok(
-                                    verify_rrsig_with_keys(message, &rrsig, rrset, *current_time)
-                                        .map(|(proof, adjusted_ttl)| RrsetProof {
-                                            proof,
-                                            adjusted_ttl,
-                                            rrsig_index: Some(i),
-                                        }),
-                                )
+                                // Report a failed signature as an error, so that select_ok()
+                                // below tries the remaining RRSIGs.
+                                match verify_rrsig_with_keys(
+                                    message,
+                                    &rrsig,
+                                    key,
+                                    rrset,
+                                    current_time,
+                                ) {
+                                    Some((proof, adjusted_ttl)) => Ok(RrsetProof {
+                                        proof,
+                                        adjusted_ttl,
+                                        rrsig_index: Some(i),
+                                    }),
+                                    None => Err(ProofError::new(
+                                        Proof::Bogus,
+                                        ProofErrorKind::RrsigsUnverified {
+                                            name: Name::from(&key.name),
+                                            record_type: key.record_type,
+                                        },
+                                    )),
+                                }
                             }
                             Err(net) => Err(ProofError::new(
                                 Proof::Bogus,
@@ -977,26 +1087,17 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
             return Err(ProofError::new(
                 Proof::Bogus,
                 ProofErrorKind::RrsigsNotPresent {
-                    name: rrset.name().clone(),
-                    record_type: rrset.record_type(),
+                    name: Name::from(&key.name),
+                    record_type: key.record_type,
                 },
             ));
         }
 
         // as long as any of the verifications is good, then the RRSET is valid.
-        let select = future::select_ok(verifications);
-
-        // this will return either a good result or the errors
-        let (proof, rest) = select.await?;
+        let (proof, rest) = future::select_ok(verifications).await?;
         drop(rest);
 
-        proof.ok_or_else(||
-            // we are in a bogus state, DS records were available (see beginning of function), but RRSIGs couldn't be verified
-            ProofError::new(Proof::Bogus, ProofErrorKind::RrsigsUnverified {
-                name: rrset.name().clone(),
-                record_type: rrset.record_type(),
-            }
-        ))
+        Ok(proof)
     }
 
     /// An internal function used to clone the handle, but maintain some information back to the
@@ -1069,18 +1170,29 @@ impl<H: DnsHandle> DnsHandle for DnssecDnsHandle<H> {
 fn verify_rrsig_with_keys(
     dnskey_message: DnsResponse,
     rrsig: &RecordRef<'_, RRSIG>,
-    rrset: &RecordSet,
+    key: &RrKey,
+    rrset: &Rrset<'_>,
     current_time: u32,
 ) -> Option<(Proof, Option<u32>)> {
     let mut tag_count = HashMap::<u16, usize>::new();
 
-    if (rrset.record_type() == RecordType::NSEC || rrset.record_type() == RecordType::NSEC3)
-        && rrset.name().num_labels() != rrsig.data().input().num_labels
+    if (key.record_type == RecordType::NSEC || key.record_type == RecordType::NSEC3)
+        && key.name.num_labels() != rrsig.data().input().num_labels
     {
         warn!(
-            rrset_name = ?rrset.name(),
-            rrset_type = ?rrset.record_type(),
+            rrset_name = ?key.name,
+            rrset_type = ?key.record_type,
             "record signature claims to be expanded from a wildcard",
+        );
+        return None;
+    }
+    if key.record_type == RecordType::NSEC3
+        && key.name.base_name().deref() != &rrsig.data().input().signer_name
+    {
+        warn!(
+            name = %key.name,
+            signer_name = %rrsig.data().input().signer_name,
+            "NSEC3 record name is malformed"
         );
         return None;
     }
@@ -1116,9 +1228,14 @@ fn verify_rrsig_with_keys(
         match dnskey.proof() {
             Proof::Secure => {
                 all_insecure = Some(false);
-                if let Ok(proof) =
-                    verify_rrset_with_dnskey(dnskey, dnskey.proof(), rrsig, rrset, current_time)
-                {
+                if let Ok(proof) = verify_rrset_with_dnskey(
+                    dnskey,
+                    dnskey.proof(),
+                    rrsig,
+                    key,
+                    rrset,
+                    current_time,
+                ) {
                     return Some((proof.0, proof.1));
                 }
             }
@@ -1144,7 +1261,7 @@ fn verify_rrsig_with_keys(
 /// Expansion, RFC 5155 B.3 - Referral to an Opt-Out Unsigned Zone, and B.4 - Wildcard Expansion.
 fn find_soa_name(verified_message: &DnsResponse) -> Option<&Name> {
     for record in &verified_message.authorities {
-        if record.record_type() == RecordType::SOA {
+        if record.record_type() == RecordType::SOA && record.proof == Proof::Secure {
             return Some(&record.name);
         }
     }
@@ -1154,15 +1271,15 @@ fn find_soa_name(verified_message: &DnsResponse) -> Option<&Name> {
 
 /// This verifies a DNSKEY record against DS records from a secure delegation.
 fn verify_dnskey(
-    rr: &RecordRef<'_, DNSKEY>,
+    dnskey_record: &RecordRef<'_, DNSKEY>,
     ds_records: &[Record<DS>],
 ) -> Result<Proof, ProofError> {
-    let key_rdata = rr.data();
+    let key_rdata = dnskey_record.data();
     let key_tag = key_rdata.calculate_key_tag().map_err(|_| {
         ProofError::new(
             Proof::Insecure,
             ProofErrorKind::ErrorComputingKeyTag {
-                name: rr.name().clone(),
+                name: dnskey_record.name().clone(),
             },
         )
     })?;
@@ -1177,20 +1294,20 @@ fn verify_dnskey(
 
     // DS check if covered by DS keys
     let mut key_authentication_attempts = 0;
-    for r in ds_records.iter().filter(|ds| ds.proof.is_secure()) {
-        if r.data.algorithm() != key_algorithm {
+    for ds_record in ds_records.iter().filter(|ds| ds.proof.is_secure()) {
+        if ds_record.data.algorithm() != key_algorithm {
             trace!(
                 "skipping DS record due to algorithm mismatch, expected algorithm {}: ({}, {})",
-                key_algorithm, r.name, r.data,
+                key_algorithm, ds_record.name, ds_record.data,
             );
 
             continue;
         }
 
-        if r.data.key_tag() != key_tag {
+        if ds_record.data.key_tag() != key_tag {
             trace!(
                 "skipping DS record due to key tag mismatch, expected tag {key_tag}: ({}, {})",
-                r.name, r.data,
+                ds_record.name, ds_record.data,
             );
 
             continue;
@@ -1209,36 +1326,41 @@ fn verify_dnskey(
             continue;
         }
 
-        if !r.data.covers(rr.name(), key_rdata).unwrap_or(false) {
+        if !ds_record
+            .data
+            .covers(dnskey_record.name(), key_rdata)
+            .unwrap_or(false)
+        {
             continue;
         }
 
         debug!(
             "validated dnskey ({}, {key_rdata}) with {} {}",
-            rr.name(),
-            r.name,
-            r.data,
+            dnskey_record.name(),
+            ds_record.name,
+            ds_record.data,
         );
 
         // If this key is valid, then it is secure
         return Ok(Proof::Secure);
     }
 
-    trace!("bogus dnskey: {}", rr.name());
+    trace!("bogus dnskey: {}", dnskey_record.name());
     Err(ProofError::new(
         Proof::Bogus,
         ProofErrorKind::DnsKeyHasNoDs {
-            name: rr.name().clone(),
+            name: dnskey_record.name().clone(),
         },
     ))
 }
 
-/// Verifies the given SIG of the RRSET with the DNSKEY.
+/// Verifies the given signature over the RRset with the given DNSKEY.
 fn verify_rrset_with_dnskey(
     dnskey: RecordRef<'_, DNSKEY>,
     dnskey_proof: Proof,
     rrsig: &RecordRef<'_, RRSIG>,
-    rrset: &RecordSet,
+    key: &RrKey,
+    rrset: &Rrset<'_>,
     current_time: u32,
 ) -> Result<(Proof, Option<u32>), ProofError> {
     match dnskey_proof {
@@ -1284,7 +1406,7 @@ fn verify_rrset_with_dnskey(
         ));
     }
 
-    let validity = RrsigValidity::check(*rrsig, rrset, dnskey, current_time);
+    let validity = RrsigValidity::check(*rrsig, key, rrset, dnskey, current_time);
     if !matches!(validity, RrsigValidity::ValidRrsig) {
         // TODO better error handling when the error payload is not immediately discarded by
         // the caller
@@ -1294,53 +1416,65 @@ fn verify_rrset_with_dnskey(
         ));
     }
 
-    dnskey
-        .data()
-        .verify_rrsig(
-            rrset.name(),
-            rrset.dns_class(),
-            rrsig.data(),
-            rrset.records(false),
-        )
-        .map(|_| {
-            if let Some(record) = rrset.record() {
-                debug!(
-                    rrset_name = ?rrset.name(),
-                    rrset_type = ?rrset.record_type(),
-                    dnskey_name = ?dnskey.name(),
-                    dnskey_data = ?dnskey.data(),
-                    "validated rrset with dnskey",
-                );
-                (
-                    Proof::Secure,
-                    Some(rrsig.data().authenticated_ttl(record, current_time)),
-                )
-            } else {
-                debug!(
-                    rrset_name = ?rrset.name(),
-                    rrset_type = ?rrset.record_type(),
-                    "unable to validate record: no record in rrset",
-                );
-                (Proof::Bogus, None)
-            }
-        })
-        .map_err(|e| {
+    let Some(first_record) = rrset.records.first() else {
+        debug!(
+            rrset_name = ?key.name,
+            rrset_type = ?key.record_type,
+            "unable to validate record: no record in rrset",
+        );
+        return Ok((Proof::Bogus, None));
+    };
+
+    if rrsig.dns_class() != DNSClass::IN {
+        debug!(
+            rrset_name = ?key.name,
+            rrset_type = ?key.record_type,
+            class = ?rrsig.dns_class(),
+            "ignoring RRSIG with class other than IN"
+        );
+        return Err(ProofError::new(
+            Proof::Bogus,
+            ProofErrorKind::Msg("RRSIG record has unsupported class".to_string()),
+        ));
+    }
+    let result = dnskey.data().verify_rrsig(
+        &key.name,
+        DNSClass::IN,
+        rrsig.data(),
+        rrset.records.iter().map(|record| &**record),
+    );
+    match result {
+        Ok(_) => {
             debug!(
-                rrset_name = ?rrset.name(),
-                rrset_type = ?rrset.record_type(),
+                rrset_name = ?key.name,
+                rrset_type = ?key.record_type,
+                dnskey_name = ?dnskey.name(),
+                dnskey_data = ?dnskey.data(),
+                "validated rrset with dnskey",
+            );
+            Ok((
+                Proof::Secure,
+                Some(rrsig.data().authenticated_ttl(first_record, current_time)),
+            ))
+        }
+        Err(e) => {
+            debug!(
+                rrset_name = ?key.name,
+                rrset_type = ?key.record_type,
                 dnskey_name = ?dnskey.name(),
                 dnskey_data = ?dnskey.data(),
                 "failed rrset validation",
             );
-            ProofError::new(
+            Err(ProofError::new(
                 Proof::Bogus,
                 ProofErrorKind::DnsKeyVerifyRrsig {
                     name: dnskey.name().clone(),
                     key_tag: rrsig.data().input().key_tag,
                     error: e,
                 },
-            )
-        })
+            ))
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1359,7 +1493,8 @@ impl RrsigValidity {
     // see section 5.3.1 of RFC4035 "Checking the RRSIG RR Validity"
     fn check(
         rrsig: RecordRef<'_, RRSIG>,
-        rrset: &RecordSet,
+        key: &RrKey,
+        rrset: &Rrset<'_>,
         dnskey: RecordRef<'_, DNSKEY>,
         current_time: u32,
     ) -> Self {
@@ -1367,22 +1502,29 @@ impl RrsigValidity {
             return Self::WrongDnskey;
         };
 
+        // "The RRSIG RR and the RRset MUST have the same owner name and the same class"
+        for record in rrset.records.iter() {
+            if record.dns_class != DNSClass::IN {
+                return Self::WrongRrsig;
+            }
+        }
+
         let current_time = SerialNumber::new(current_time);
         let sig_input = rrsig.data().input();
         if !(
             // "The RRSIG RR and the RRset MUST have the same owner name and the same class"
-            rrsig.name() == rrset.name() &&
-            rrsig.dns_class() == rrset.dns_class() &&
+            *rrsig.name() == **key.name() &&
 
-            // "The RRSIG RR's Signer's Name field MUST be the name of the zone that contains the RRset"
-            // TODO(^) the zone name is in the SOA record, which is not accessible from here
+            // "The RRSIG RR's Signer's Name field MUST be the name of the zone that contains the
+            // RRset"
+            sig_input.signer_name.zone_of(key.name()) &&
 
             // "The RRSIG RR's Type Covered field MUST equal the RRset's type"
-            sig_input.type_covered == rrset.record_type() &&
+            sig_input.type_covered == key.record_type &&
 
-            // "The number of labels in the RRset owner name MUST be greater than or equal to the value
-            // in the RRSIG RR's Labels field"
-            rrset.name().num_labels() >= sig_input.num_labels
+            // "The number of labels in the RRset owner name MUST be greater than or equal to the
+            // value in the RRSIG RR's Labels field"
+            key.name.num_labels() >= sig_input.num_labels
         ) {
             return Self::WrongRrsig;
         }
@@ -1390,12 +1532,12 @@ impl RrsigValidity {
         // Section 3.1.5 of RFC4034 states that 'all comparisons involving these fields MUST use
         // "Serial number arithmetic", as defined in RFC1982'
         if !(
-            // "The validator's notion of the current time MUST be less than or equal to the time listed
-            // in the RRSIG RR's Expiration field"
+            // "The validator's notion of the current time MUST be less than or equal to the time
+            // listed in the RRSIG RR's Expiration field"
             current_time <= sig_input.sig_expiration &&
 
-            // "The validator's notion of the current time MUST be greater than or equal to the time
-            // listed in the RRSIG RR's Inception field"
+            // "The validator's notion of the current time MUST be greater than or equal to the
+            // time listed in the RRSIG RR's Inception field"
             current_time >= sig_input.sig_inception
         ) {
             return Self::ExpiredRrsig;
@@ -1437,7 +1579,7 @@ impl ValidationCache {
     fn new(capacity: usize) -> Self {
         Self {
             inner: Arc::new(Mutex::new(LruCache::new(capacity))),
-            negative_ttl: None,
+            negative_ttl: Some(Duration::from_secs(1)..=BOGUS_CACHE_TTL),
             positive_ttl: None,
         }
     }
@@ -1451,15 +1593,15 @@ impl ValidationCache {
 
         if Instant::now() < ttl {
             debug!(
-                name = ?context.rrset.name(),
-                record_type = ?context.rrset.record_type(),
+                name = ?context.key.name,
+                record_type = ?context.key.record_type,
                 "returning cached DNSSEC validation",
             );
             Some(cached)
         } else {
             debug!(
-                name = ?context.rrset.name(),
-                record_type = ?context.rrset.record_type(),
+                name = ?context.key.name,
+                record_type = ?context.key.record_type,
                 "cached DNSSEC validation expired"
             );
             None
@@ -1473,8 +1615,8 @@ impl ValidationCache {
         cx: &RrsetVerificationContext<'_>,
     ) {
         debug!(
-            name = ?cx.rrset.name(),
-            record_type = ?cx.rrset.record_type(),
+            name = ?cx.key.name,
+            record_type = ?cx.key.record_type,
             "inserting DNSSEC validation cache entry",
         );
 
@@ -1487,10 +1629,10 @@ impl ValidationCache {
             (min, max) = positive_bounds.into_inner();
         }
 
-        let Some(record) = cx.rrset.record() else {
+        let Some(first_record) = cx.rrset.records.first() else {
             debug!(
-                name = ?cx.rrset.name(),
-                record_type = ?cx.rrset.record_type(),
+                name = ?cx.key.name,
+                record_type = ?cx.key.record_type,
                 "unable to insert cache entry - no record in rrset",
             );
             return;
@@ -1499,16 +1641,186 @@ impl ValidationCache {
         self.inner.lock().insert(
             key,
             (
-                Instant::now() + Duration::from_secs(record.ttl.into()).clamp(min, max),
+                Instant::now() + Duration::from_secs(first_record.ttl.into()).clamp(min, max),
                 proof.clone(),
             ),
         );
     }
 }
 
+/// A collection of RRsets, with mutable access to the underlying records.
+struct RrsetMap<'a>(HashMap<RrKey, Rrset<'a>>);
+
+impl<'a> RrsetMap<'a> {
+    /// Splits records into RRsets.
+    fn new(records: &'a mut [Record]) -> Self {
+        let mut map = HashMap::<RrKey, Rrset<'_>>::new();
+        for record in records.iter_mut() {
+            let (is_rrsig, record_type) = match &record.data {
+                RData::DNSSEC(DNSSECRData::RRSIG(rrsig)) => (true, rrsig.input().type_covered),
+                _ => (false, record.record_type()),
+            };
+
+            let rrset = map
+                .entry(RrKey::new(LowerName::new(&record.name), record_type))
+                .or_default();
+            match is_rrsig {
+                true => &mut rrset.signatures,
+                false => &mut rrset.records,
+            }
+            .push(record);
+        }
+        Self(map)
+    }
+}
+
+impl<'a> Deref for RrsetMap<'a> {
+    type Target = HashMap<RrKey, Rrset<'a>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'a> DerefMut for RrsetMap<'a> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+/// Represents an RRset as a collection of mutable references to [`Record`]s.
+#[derive(Default)]
+struct Rrset<'a> {
+    records: Vec<&'a mut Record>,
+    signatures: Vec<&'a mut Record>,
+}
+
+/// A collection of RRsets that have had their signatures verified.
+struct VerifiedRrsetMap<'a>(HashMap<RrKey, VerifiedRrset<'a>>);
+
+impl<'a> Deref for VerifiedRrsetMap<'a> {
+    type Target = HashMap<RrKey, VerifiedRrset<'a>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'a> DerefMut for VerifiedRrsetMap<'a> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+/// An RRset, along with the results of signature verification.
+struct VerifiedRrset<'a> {
+    records: Vec<&'a mut Record>,
+    signatures: Vec<&'a Record>,
+    outcome: RrsigVerificationOutcome<'a>,
+}
+
+impl<'a> VerifiedRrset<'a> {
+    /// Updates the RRset with verification results and produces a `VerifiedRrset`.
+    fn update_rrset(
+        result: Result<RrsetProof, ProofError>,
+        name: &LowerName,
+        record_type: RecordType,
+        mut rrset: Rrset<'a>,
+    ) -> Self {
+        let proof = match result {
+            Ok(proof) => {
+                debug!("verified: {name} record_type: {record_type}");
+                proof
+            }
+            Err(err) => {
+                match err.kind() {
+                    ProofErrorKind::DsResponseInsecure { .. } => {
+                        debug!("verified insecure {name}/{record_type}")
+                    }
+                    kind => {
+                        debug!("failed to verify: {name} record_type: {record_type}: {kind}")
+                    }
+                }
+                RrsetProof {
+                    proof: err.proof,
+                    adjusted_ttl: None,
+                    rrsig_index: None,
+                }
+            }
+        };
+
+        let RrsetProof {
+            proof,
+            adjusted_ttl,
+            rrsig_index: rrsig_idx,
+        } = proof;
+
+        for record in rrset.records.iter_mut() {
+            record.proof = proof;
+            if let (Proof::Secure, Some(ttl)) = (proof, adjusted_ttl) {
+                record.ttl = ttl;
+            }
+        }
+
+        // only mark the RRSIG used for the proof
+        if let Some(rrsig_idx) = rrsig_idx {
+            if let Some(rrsig) = rrset.signatures.get_mut(rrsig_idx) {
+                rrsig.proof = proof;
+                if let (Proof::Secure, Some(ttl)) = (proof, adjusted_ttl) {
+                    rrsig.ttl = ttl;
+                }
+            } else {
+                warn!(
+                    "bad rrsig index {rrsig_idx} rrsigs.len = {}",
+                    rrset.signatures.len()
+                );
+            }
+        }
+
+        // Change from mutable references to immutable references. (This should be cheap due to
+        // specialization and optimization)
+        let signatures: Vec<&Record> = rrset
+            .signatures
+            .into_iter()
+            .map(|record| &*record)
+            .collect();
+
+        // Combine the `Proof` from the signature verification with the RRSIG record, if it was
+        // successful.
+        let outcome = match (proof, rrsig_idx.and_then(|i| signatures.get(i))) {
+            (
+                Proof::Secure,
+                Some(Record {
+                    name,
+                    data: RData::DNSSEC(DNSSECRData::RRSIG(rrsig)),
+                    ..
+                }),
+            ) => RrsigVerificationOutcome::Secure { owner: name, rrsig },
+            (Proof::Insecure, _) => RrsigVerificationOutcome::Insecure,
+            (Proof::Bogus, _) | (Proof::Indeterminate, _) | (Proof::Secure, _) => {
+                RrsigVerificationOutcome::Bogus
+            }
+        };
+
+        Self {
+            records: rrset.records,
+            signatures,
+            outcome,
+        }
+    }
+}
+
+/// Signature verification result for an RRset.
+enum RrsigVerificationOutcome<'a> {
+    Secure { owner: &'a Name, rrsig: &'a RRSIG },
+    Insecure,
+    Bogus,
+}
+
 struct RrsetVerificationContext<'a> {
     query: &'a Query,
-    rrset: &'a RecordSet,
+    key: &'a RrKey,
+    rrset: &'a Rrset<'a>,
     options: DnsRequestOptions,
     current_time: u32,
 }
@@ -1522,22 +1834,32 @@ impl<'a> RrsetVerificationContext<'a> {
         self.query.name.hash(&mut hasher);
         self.query.query_class.hash(&mut hasher);
         self.query.query_type.hash(&mut hasher);
-        self.rrset.name().hash(&mut hasher);
-        self.rrset.dns_class().hash(&mut hasher);
-        self.rrset.record_type().hash(&mut hasher);
+        self.key.name.hash(&mut hasher);
+        self.key.record_type.hash(&mut hasher);
 
-        for rec in self.rrset.records(true) {
+        for rec in self.rrset.records.iter() {
+            rec.name.hash(&mut hasher);
+            rec.dns_class.hash(&mut hasher);
+            rec.data.hash(&mut hasher);
+        }
+        for rec in self.rrset.signatures.iter() {
             rec.name.hash(&mut hasher);
             rec.dns_class.hash(&mut hasher);
             rec.data.hash(&mut hasher);
         }
 
-        ValidationCacheKey(hasher.finish())
+        ValidationCacheKey(hasher.finish(), self.query.clone())
     }
 }
 
-#[derive(Hash, Eq, PartialEq)]
-struct ValidationCacheKey(u64);
+#[derive(Eq, PartialEq)]
+struct ValidationCacheKey(u64, Query);
+
+impl Hash for ValidationCacheKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
 
 /// Verifies NSEC records
 ///
@@ -1619,15 +1941,27 @@ fn verify_nsec(
         query.name.base_name()
     };
 
-    let have_answer = !answers.is_empty();
+    let have_answer = answers.iter().any(|record| query.matches_record(record));
 
     // For a no data response with a directly matching NSEC record, we just need to verify the NSEC
     // type set does not contain the query type or CNAME.
     if let Some((_, nsec_data)) = nsecs.iter().find(|(name, _)| &query.name == *name) {
-        return if nsec_data.type_set().contains(query.query_type)
-            || nsec_data.type_set().contains(RecordType::CNAME)
-        {
+        let types = nsec_data.type_set();
+        return if types.contains(query.query_type) || types.contains(RecordType::CNAME) {
             nsec1_yield(Proof::Bogus, "direct match, record type should be present")
+        } else if query.query_type != RecordType::DS && nsec_data.is_ancestor_delegation() {
+            // RFC 6840 §4.1: a parent-side NSEC at the cut only authenticates the
+            // absence of DS at that owner; it cannot deny other types there.
+            nsec1_yield(Proof::Bogus, "direct match is an ancestor-delegation NSEC")
+        } else if query.query_type == RecordType::DS
+            && nsec_data.type_set().contains(RecordType::SOA)
+        {
+            // RFC 4035 §5.2: "A security-aware resolver MUST use the parent NSEC RR when attempting
+            // to prove that a DS RRset does not exist."
+            nsec1_yield(
+                Proof::Bogus,
+                "direct match for DS query is an NSEC record from the child side of the zone cut",
+            )
         } else if response_code == ResponseCode::NoError && !have_answer {
             nsec1_yield(Proof::Secure, "direct match")
         } else {
@@ -1639,7 +1973,7 @@ fn verify_nsec(
     }
 
     let Some((covering_nsec_name, covering_nsec_data)) =
-        find_nsec_covering_record(soa_name, &query.name, nsecs)
+        find_nsec_covering_record(&query.name, nsecs)
     else {
         return nsec1_yield(
             Proof::Bogus,
@@ -1647,13 +1981,28 @@ fn verify_nsec(
         );
     };
 
+    // RFC 4035 §3.1.3.2 / §5.4 / RFC 8020 §3.1: a next-domain below the
+    // query name puts the query name on the path from owner to next, so
+    // it exists as an empty non-terminal. NODATA is correct, NXDOMAIN
+    // contradicts the proof. Skip the wrap-around NSEC (next is the
+    // apex) and wildcard expansion (have_answer needs the full
+    // closest-encloser proof).
+    let covering_next = covering_nsec_data.next_domain_name();
+    if !have_answer && Some(covering_next) != soa_name && query.name.zone_of(covering_next) {
+        return if response_code == ResponseCode::NXDomain {
+            nsec1_yield(Proof::Bogus, "NXDOMAIN at proven empty non-terminal")
+        } else {
+            nsec1_yield(Proof::Secure, "empty non-terminal NODATA")
+        };
+    }
+
     // Identify the names that exist (including names of empty non terminals) that are parents of
     // the query name. Pick the longest such name, because wildcard synthesis would start looking
     // for a wildcard record there.
     for seed_name in [covering_nsec_name, covering_nsec_data.next_domain_name()] {
         let mut candidate_name = seed_name.clone();
         while candidate_name.num_labels() > next_closest_encloser.num_labels() {
-            if candidate_name.zone_of(&query.name) {
+            if candidate_name != query.name && candidate_name.zone_of(&query.name) {
                 next_closest_encloser = candidate_name;
                 break;
             }
@@ -1719,7 +2068,7 @@ fn verify_nsec(
             .map(|(name, _)| (*name).clone())
     };
 
-    match find_nsec_covering_record(soa_name, &wildcard_name, nsecs) {
+    match find_nsec_covering_record(&wildcard_name, nsecs) {
         // For NXDomain responses, we've already proved the record does not exist. Now we just need to prove
         // the wildcard name is covered.
         Some((_, _)) if response_code == ResponseCode::NXDomain && !have_answer => {
@@ -1731,7 +2080,7 @@ fn verify_nsec(
             if response_code == ResponseCode::NoError
                 && have_answer
                 && no_closer_matches(&query.name, soa_name, nsecs, wildcard_base_name.as_ref())
-                && find_nsec_covering_record(soa_name, &query.name, nsecs).is_some() =>
+                && find_nsec_covering_record(&query.name, nsecs).is_some() =>
         {
             nsec1_yield(
                 Proof::Secure,
@@ -1800,7 +2149,7 @@ fn no_closer_matches(
             return false;
         };
 
-        if find_nsec_covering_record(soa, &wildcard, nsecs).is_none() {
+        if find_nsec_covering_record(&wildcard, nsecs).is_none() {
             debug!(%wildcard, %name, ?nsecs, "covering record does not exist for name");
             return false;
         }
@@ -1812,16 +2161,25 @@ fn no_closer_matches(
 }
 
 /// Find the NSEC record covering `test_name`, if any.
+///
+/// A zone-wrap NSEC (the last record in the zone) is detected by checking
+/// that `next_domain_name <= nsec_name`, which is an intrinsic property of
+/// the NSEC chain and does not depend on the SOA owner name.
 fn find_nsec_covering_record<'a>(
-    soa_name: Option<&Name>,
     test_name: &Name,
     nsecs: &[(&'a Name, &'a NSEC)],
 ) -> Option<(&'a Name, &'a NSEC)> {
     nsecs.iter().copied().find(|(nsec_name, nsec_data)| {
-        let next_domain_name = nsec_data.next_domain_name();
+        // RFC 6840 §4.1: a parent-side NSEC at the cut MUST NOT be used to
+        // assume nonexistence of any name below the cut.
+        if nsec_data.is_ancestor_delegation() && nsec_name.zone_of(test_name) {
+            return false;
+        }
 
+        let next_domain_name = nsec_data.next_domain_name();
         test_name > nsec_name
-            && (test_name < next_domain_name || Some(next_domain_name) == soa_name)
+            && (test_name < next_domain_name
+                || next_domain_name <= nsec_name && next_domain_name.zone_of(test_name))
     })
 }
 
@@ -1838,6 +2196,12 @@ pub(super) fn proof_log_yield(
     );
     proof
 }
+
+/// Maximum cache lifetime for an RRset with BOGUS validation.
+///
+/// RFC 4035 §4.7 requires implementations to assign a small TTL since the wire TTL
+/// is attacker-influenced and RFC 9520 §3.2 caps cached resolution failures at 300s.
+pub const BOGUS_CACHE_TTL: Duration = Duration::from_secs(60);
 
 /// The maximum number of key tag collisions to accept when:
 ///
@@ -1856,23 +2220,35 @@ const DEFAULT_VALIDATION_CACHE_SIZE: usize = 1_048_576;
 
 #[cfg(test)]
 mod test {
-    use super::{no_closer_matches, verify_nsec};
+    use std::{
+        net::Ipv4Addr,
+        time::{Duration, Instant},
+    };
+
+    use super::{Rrset, RrsigValidity, find_nsec_covering_record, no_closer_matches, verify_nsec};
     use crate::{
-        dnssec::Proof,
+        dnssec::{
+            DnsRequestOptions, Proof, ProofError, ProofErrorKind, RrsetVerificationContext,
+            ValidationCache,
+        },
         proto::{
             ProtoError,
             dnssec::{
-                Algorithm,
-                rdata::{DNSSECRData, NSEC as rdataNSEC, RRSIG as rdataRRSIG, SigInput},
+                Algorithm, PublicKeyBuf,
+                rdata::{
+                    DNSKEY as rdataDNSKEY, DNSSECRData, NSEC as rdataNSEC, RRSIG as rdataRRSIG,
+                    SigInput,
+                },
             },
             op::{Query, ResponseCode},
             rr::{
                 Name, RData, Record,
-                RecordType::{A, AAAA, DNSKEY, MX, NS, NSEC, RRSIG, SOA, TXT},
-                SerialNumber, rdata,
+                RecordType::{A, AAAA, DNSKEY, DS, MX, NS, NSEC, RRSIG, SOA, TXT},
+                RrKey, SerialNumber, rdata,
             },
         },
     };
+
     use test_support::subscribe;
 
     #[test]
@@ -2084,6 +2460,305 @@ mod test {
                 ],
             ),
             Proof::Bogus
+        );
+
+        Ok(())
+    }
+
+    // RFC 6840 §4.1: an ancestor-delegation NSEC at a zone cut (parent-side, with NS set
+    // and SOA clear) MUST NOT be used to prove nonexistence of any name strictly below
+    // that cut. The signer is the parent and the only authenticated denial it can carry is
+    // for DS at the cut owner itself.
+    #[test]
+    fn nsec_invalid_ancestor_delegation_nxdomain() -> Result<(), ProtoError> {
+        subscribe();
+
+        assert_eq!(
+            verify_nsec(
+                &Query::new(Name::from_ascii("www.deleg.")?, A),
+                Some(&Name::root()),
+                ResponseCode::NXDomain,
+                &[],
+                &[
+                    // Parent-side ancestor-delegation NSEC at the zone cut.
+                    (
+                        &Name::from_ascii("deleg.")?,
+                        &rdataNSEC::new(Name::from_ascii("honest.")?, [NS, DS, RRSIG, NSEC],),
+                    ),
+                    // Root NSEC covering `*.` (the slot where a wildcard at the
+                    // root would live), used here to attempt to prove that no
+                    // wildcard at the parent could synthesize the answer.
+                    (
+                        &Name::root(),
+                        &rdataNSEC::new(
+                            Name::from_ascii("deleg.")?,
+                            [NS, SOA, RRSIG, NSEC, DNSKEY],
+                        ),
+                    ),
+                ],
+            ),
+            Proof::Bogus
+        );
+
+        // NODATA at the cut owner itself: the same parent-side NSEC must not
+        // authenticate the absence of any type other than DS at `deleg.`.
+        assert_eq!(
+            verify_nsec(
+                &Query::new(Name::from_ascii("deleg.")?, A),
+                Some(&Name::root()),
+                ResponseCode::NoError,
+                &[],
+                &[(
+                    &Name::from_ascii("deleg.")?,
+                    &rdataNSEC::new(Name::from_ascii("honest.")?, [NS, DS, RRSIG, NSEC],),
+                )],
+            ),
+            Proof::Bogus
+        );
+
+        // RFC 6840 §4.1 exception: the parent-side NSEC at the cut DOES
+        // authenticate the absence of DS at the cut owner. This is the only
+        // legitimate use of this NSEC and must continue to validate.
+        assert_eq!(
+            verify_nsec(
+                &Query::new(Name::from_ascii("insecure-deleg.")?, DS),
+                Some(&Name::root()),
+                ResponseCode::NoError,
+                &[],
+                &[(
+                    &Name::from_ascii("insecure-deleg.")?,
+                    &rdataNSEC::new(Name::from_ascii("next.")?, [NS, RRSIG, NSEC],),
+                )],
+            ),
+            Proof::Secure
+        );
+
+        Ok(())
+    }
+
+    // RFC 4035 §3.1.3.2 / §5.4 / RFC 8020 §3.1: an NSEC whose Next Domain
+    // Name is a strict descendant of the query name proves that the query
+    // name exists as an empty non-terminal (ENT). Such an NSEC must not
+    // authenticate NXDOMAIN at the query name. The correct rcode is
+    // NOERROR/NODATA.
+    #[test]
+    fn nsec_invalid_empty_non_terminal_nxdomain() -> Result<(), ProtoError> {
+        subscribe();
+
+        // Single-label ENT covered by the apex NSEC.
+        assert_eq!(
+            verify_nsec(
+                &Query::new(Name::from_ascii("b.poc.")?, TXT),
+                Some(&Name::from_ascii("poc.")?),
+                ResponseCode::NXDomain,
+                &[],
+                &[(
+                    &Name::from_ascii("poc.")?,
+                    &rdataNSEC::new(
+                        Name::from_ascii("a.b.poc.")?,
+                        [NS, SOA, TXT, RRSIG, NSEC, DNSKEY],
+                    ),
+                )],
+            ),
+            Proof::Bogus
+        );
+
+        // Deeper ENT covered by a mid-zone NSEC.
+        assert_eq!(
+            verify_nsec(
+                &Query::new(Name::from_ascii("y.z.poc.")?, TXT),
+                Some(&Name::from_ascii("poc.")?),
+                ResponseCode::NXDomain,
+                &[],
+                &[(
+                    &Name::from_ascii("z.poc.")?,
+                    &rdataNSEC::new(Name::from_ascii("x.y.z.poc.")?, [TXT, RRSIG, NSEC],),
+                )],
+            ),
+            Proof::Bogus
+        );
+
+        // Single-label ENT covered by a non-apex NSEC.
+        assert_eq!(
+            verify_nsec(
+                &Query::new(Name::from_ascii("b.poc.")?, TXT),
+                Some(&Name::from_ascii("poc.")?),
+                ResponseCode::NXDomain,
+                &[],
+                &[(
+                    &Name::from_ascii("a.poc.")?,
+                    &rdataNSEC::new(Name::from_ascii("c.b.poc.")?, [TXT, RRSIG, NSEC],),
+                )],
+            ),
+            Proof::Bogus
+        );
+
+        // Same proof shape with rcode=NoError is the legitimate ENT NODATA
+        // response per RFC 8020 §3.1 and must validate.
+        assert_eq!(
+            verify_nsec(
+                &Query::new(Name::from_ascii("b.poc.")?, TXT),
+                Some(&Name::from_ascii("poc.")?),
+                ResponseCode::NoError,
+                &[],
+                &[(
+                    &Name::from_ascii("poc.")?,
+                    &rdataNSEC::new(
+                        Name::from_ascii("a.b.poc.")?,
+                        [NS, SOA, TXT, RRSIG, NSEC, DNSKEY],
+                    ),
+                )],
+            ),
+            Proof::Secure
+        );
+
+        // Deeper ENT NODATA companion.
+        assert_eq!(
+            verify_nsec(
+                &Query::new(Name::from_ascii("y.z.poc.")?, TXT),
+                Some(&Name::from_ascii("poc.")?),
+                ResponseCode::NoError,
+                &[],
+                &[(
+                    &Name::from_ascii("z.poc.")?,
+                    &rdataNSEC::new(Name::from_ascii("x.y.z.poc.")?, [TXT, RRSIG, NSEC],),
+                )],
+            ),
+            Proof::Secure
+        );
+
+        // True NXDOMAIN with a sibling next-domain must remain Secure.
+        assert_eq!(
+            verify_nsec(
+                &Query::new(Name::from_ascii("b.poc.")?, TXT),
+                Some(&Name::from_ascii("poc.")?),
+                ResponseCode::NXDomain,
+                &[],
+                &[
+                    (
+                        &Name::from_ascii("a.poc.")?,
+                        &rdataNSEC::new(Name::from_ascii("c.poc.")?, [TXT, RRSIG, NSEC],),
+                    ),
+                    // Apex NSEC covering `*.poc.` to rule out a wildcard.
+                    (
+                        &Name::from_ascii("poc.")?,
+                        &rdataNSEC::new(
+                            Name::from_ascii("a.poc.")?,
+                            [NS, SOA, RRSIG, NSEC, DNSKEY],
+                        ),
+                    ),
+                ],
+            ),
+            Proof::Secure
+        );
+
+        // Ancestor-delegation NSEC (NS set, SOA clear) at `a.poc.` marks an
+        // insecure delegation at a sibling of the ENT. Its signer is the
+        // parent zone `poc.`, and a next-domain of `c.b.poc.` proves that
+        // `b.poc.` exists as an ENT in `poc.`. RFC 6840 §4.1 only forbids
+        // using this NSEC to deny names below the cut at `a.poc.`; using it
+        // to prove ENT existence at the sibling `b.poc.` is legitimate.
+        assert_eq!(
+            verify_nsec(
+                &Query::new(Name::from_ascii("b.poc.")?, TXT),
+                Some(&Name::from_ascii("poc.")?),
+                ResponseCode::NoError,
+                &[],
+                &[(
+                    &Name::from_ascii("a.poc.")?,
+                    &rdataNSEC::new(Name::from_ascii("c.b.poc.")?, [NS, RRSIG, NSEC],),
+                )],
+            ),
+            Proof::Secure
+        );
+
+        // Same shape under NXDOMAIN: the rcode contradicts the proof that
+        // `b.poc.` exists, so the validator must reject as Bogus regardless
+        // of the covering NSEC's ancestor-delegation flag.
+        assert_eq!(
+            verify_nsec(
+                &Query::new(Name::from_ascii("b.poc.")?, TXT),
+                Some(&Name::from_ascii("poc.")?),
+                ResponseCode::NXDomain,
+                &[],
+                &[(
+                    &Name::from_ascii("a.poc.")?,
+                    &rdataNSEC::new(Name::from_ascii("c.b.poc.")?, [NS, RRSIG, NSEC],),
+                )],
+            ),
+            Proof::Bogus
+        );
+
+        // A NoError response with answer records must not short-circuit to
+        // Secure based on an ENT-shaped NSEC alone. Wildcard expansion
+        // requires the full closest-encloser proof.
+        let input = SigInput {
+            type_covered: TXT,
+            algorithm: Algorithm::ED25519,
+            num_labels: 2,
+            original_ttl: 3600,
+            sig_expiration: SerialNumber::new(0),
+            sig_inception: SerialNumber::new(0),
+            key_tag: 0,
+            signer_name: Name::root(),
+        };
+        let rrsig = rdataRRSIG::from_sig(input, vec![]);
+        let mut rrsig_record = Record::from_rdata(
+            Name::from_ascii("b.poc.")?,
+            3600,
+            RData::DNSSEC(DNSSECRData::RRSIG(rrsig)),
+        );
+        rrsig_record.proof = Proof::Secure;
+        let answers = [
+            Record::from_rdata(
+                Name::from_ascii("b.poc.")?,
+                3600,
+                RData::TXT(rdata::TXT::new([b"forged".to_vec()].into_iter()).unwrap()),
+            ),
+            rrsig_record,
+        ];
+        assert_eq!(
+            verify_nsec(
+                &Query::new(Name::from_ascii("b.poc.")?, TXT),
+                Some(&Name::from_ascii("poc.")?),
+                ResponseCode::NoError,
+                &answers,
+                &[(
+                    &Name::from_ascii("poc.")?,
+                    &rdataNSEC::new(
+                        Name::from_ascii("a.b.poc.")?,
+                        [NS, SOA, TXT, RRSIG, NSEC, DNSKEY],
+                    ),
+                )],
+            ),
+            Proof::Bogus
+        );
+
+        // Wrap-around NSEC where next-domain is the SOA owner. The SOA is
+        // an ancestor of every name in the zone, so this case must be
+        // excluded from the ENT check.
+        assert_eq!(
+            verify_nsec(
+                &Query::new(Name::from_ascii("zzz.poc.")?, TXT),
+                Some(&Name::from_ascii("poc.")?),
+                ResponseCode::NXDomain,
+                &[],
+                &[
+                    (
+                        &Name::from_ascii("last.poc.")?,
+                        &rdataNSEC::new(Name::from_ascii("poc.")?, [TXT, RRSIG, NSEC],),
+                    ),
+                    // Apex NSEC covering `*.poc.` to rule out a wildcard.
+                    (
+                        &Name::from_ascii("poc.")?,
+                        &rdataNSEC::new(
+                            Name::from_ascii("a.poc.")?,
+                            [NS, SOA, RRSIG, NSEC, DNSKEY],
+                        ),
+                    ),
+                ],
+            ),
+            Proof::Secure
         );
 
         Ok(())
@@ -2472,5 +3147,371 @@ mod test {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn rrsig_off_tree_signer_rejected() {
+        subscribe();
+        let (key, rrset, rrsig_rec, dnskey_rec) =
+            make_rrsig_check_inputs("www.victim.hack.", "evil.hack.");
+        let rrsig_ref = rrsig_rec.try_borrow::<rdataRRSIG>().unwrap();
+        let dnskey_ref = dnskey_rec.try_borrow::<rdataDNSKEY>().unwrap();
+        assert!(matches!(
+            RrsigValidity::check(rrsig_ref, &key, &rrset, dnskey_ref, 1000),
+            RrsigValidity::WrongRrsig
+        ));
+    }
+
+    #[test]
+    fn rrsig_zone_signer_accepted() {
+        subscribe();
+        let (key, rrset, rrsig_rec, dnskey_rec) =
+            make_rrsig_check_inputs("www.victim.hack.", "victim.hack.");
+        let rrsig_ref = rrsig_rec.try_borrow::<rdataRRSIG>().unwrap();
+        let dnskey_ref = dnskey_rec.try_borrow::<rdataDNSKEY>().unwrap();
+        assert!(matches!(
+            RrsigValidity::check(rrsig_ref, &key, &rrset, dnskey_ref, 1000),
+            RrsigValidity::ValidRrsig
+        ));
+    }
+
+    #[test]
+    fn rrsig_apex_self_signed_accepted() {
+        subscribe();
+        let (key, rrset, rrsig_rec, dnskey_rec) =
+            make_rrsig_check_inputs("victim.hack.", "victim.hack.");
+        let rrsig_ref = rrsig_rec.try_borrow::<rdataRRSIG>().unwrap();
+        let dnskey_ref = dnskey_rec.try_borrow::<rdataDNSKEY>().unwrap();
+        assert!(matches!(
+            RrsigValidity::check(rrsig_ref, &key, &rrset, dnskey_ref, 1000),
+            RrsigValidity::ValidRrsig
+        ));
+    }
+
+    #[test]
+    fn rrsig_parent_signer_accepted() {
+        subscribe();
+        let (key, rrset, rrsig_rec, dnskey_rec) = make_rrsig_check_inputs("victim.hack.", "hack.");
+        let rrsig_ref = rrsig_rec.try_borrow::<rdataRRSIG>().unwrap();
+        let dnskey_ref = dnskey_rec.try_borrow::<rdataDNSKEY>().unwrap();
+        assert!(matches!(
+            RrsigValidity::check(rrsig_ref, &key, &rrset, dnskey_ref, 1000),
+            RrsigValidity::ValidRrsig
+        ));
+    }
+
+    #[test]
+    fn rrsig_child_cannot_sign_parent() {
+        subscribe();
+        let (key, rrset, rrsig_rec, dnskey_rec) = make_rrsig_check_inputs("hack.", "victim.hack.");
+        let rrsig_ref = rrsig_rec.try_borrow::<rdataRRSIG>().unwrap();
+        let dnskey_ref = dnskey_rec.try_borrow::<rdataDNSKEY>().unwrap();
+        assert!(matches!(
+            RrsigValidity::check(rrsig_ref, &key, &rrset, dnskey_ref, 1000),
+            RrsigValidity::WrongRrsig
+        ));
+    }
+
+    /// Build inputs for testing `RrsigValidity::check()`. The RRSIG and DNSKEY have consistent key
+    /// tags, algorithms, and time windows so that only the signer-name/zone relationship determines
+    /// the outcome.
+    fn make_rrsig_check_inputs(
+        rrset_name: &str,
+        signer_name: &str,
+    ) -> (RrKey, Rrset<'static>, Record, Record) {
+        let rrset_name = Name::from_ascii(rrset_name).unwrap();
+        let signer_name = Name::from_ascii(signer_name).unwrap();
+
+        let dnskey = rdataDNSKEY::new(
+            true,  // zone_key
+            true,  // secure_entry_point
+            false, // revoke
+            PublicKeyBuf::new(vec![0u8; 32], Algorithm::ED25519),
+        );
+        let key_tag = dnskey.calculate_key_tag().unwrap();
+
+        let sig_input = SigInput {
+            type_covered: A,
+            algorithm: Algorithm::ED25519,
+            num_labels: rrset_name.num_labels(),
+            original_ttl: 300,
+            sig_expiration: SerialNumber::new(1_000_000),
+            sig_inception: SerialNumber::new(0),
+            key_tag,
+            signer_name: signer_name.clone(),
+        };
+        let rrsig = rdataRRSIG::from_sig(sig_input, vec![0u8; 64]);
+
+        let rrkey = RrKey::new((&rrset_name).into(), A);
+        let rrset = Rrset {
+            records: Vec::new(),
+            signatures: Vec::new(),
+        };
+        let rrsig_record =
+            Record::from_rdata(rrset_name, 300, RData::DNSSEC(DNSSECRData::RRSIG(rrsig)));
+        let dnskey_record =
+            Record::from_rdata(signer_name, 300, RData::DNSSEC(DNSSECRData::DNSKEY(dnskey)));
+
+        (rrkey, rrset, rrsig_record, dnskey_record)
+    }
+
+    #[test]
+    fn validation_cache_clamps_bogus_ttl() {
+        // RFC 4035 §4.7:
+        //   Since RRsets that fail to validate do not have trustworthy TTLs,
+        //   the implementation MUST assign a TTL.  This TTL SHOULD be small,
+        //   in order to mitigate the effect of caching the results of an
+        //   attack.
+
+        let name = Name::from_ascii("bogus.example.").unwrap();
+        let query = Query::new(name.clone(), A);
+
+        let key = RrKey::new((&name).into(), A);
+        let mut record = Record::from_rdata(name, 3600, RData::A(rdata::A::new(10, 0, 0, 1)));
+        let rrset = Rrset {
+            records: vec![&mut record],
+            signatures: vec![],
+        };
+
+        let cx = RrsetVerificationContext {
+            query: &query,
+            key: &key,
+            rrset: &rrset,
+            options: DnsRequestOptions::default(),
+            current_time: 0,
+        };
+
+        let cache = ValidationCache::new(8);
+        let before = Instant::now();
+        cache.insert(
+            Err(ProofError::new(
+                Proof::Bogus,
+                ProofErrorKind::Msg("forced bogus".into()),
+            )),
+            cx.key(),
+            &cx,
+        );
+
+        let stored_until = cache
+            .inner
+            .lock()
+            .get_mut(&cx.key())
+            .expect("entry just inserted")
+            .0;
+        let lifetime = stored_until.duration_since(before);
+        assert!(
+            // RFC 4035 §3.2:
+            //   resolution failures MUST NOT be cached for longer than 5 minutes.
+            lifetime <= Duration::from_secs(60 * 5),
+            "Bogus validation cached for {lifetime:?}, must be <= 5m",
+        );
+    }
+
+    /// Zone-wrap NSEC detection uses the intrinsic `next <= owner` property
+    /// instead of relying on the SOA owner name.
+    #[test]
+    fn find_nsec_covering_record_zone_wrap() -> Result<(), ProtoError> {
+        // A zone-wrap NSEC: last record in the zone points back to the zone apex.
+        // `record.example. NSEC example.` covers everything > record.example.
+        let nsec_name = Name::from_ascii("record.example.")?;
+        let nsec_data = rdataNSEC::new(Name::from_ascii("example.")?, [A, NSEC, RRSIG]);
+        let nsecs = [(&nsec_name, &nsec_data)];
+
+        // A name canonically after the NSEC owner should be covered by the wrap.
+        let covered = Name::from_ascii("zzzz.example.")?;
+        assert!(find_nsec_covering_record(&covered, &nsecs).is_some());
+
+        // A name canonically before the NSEC owner should NOT be covered.
+        let not_covered = Name::from_ascii("aaa.example.")?;
+        assert!(find_nsec_covering_record(&not_covered, &nsecs).is_none());
+
+        Ok(())
+    }
+
+    /// Confirm that a wraparound NSEC record from a different zone won't be accepted as a covering
+    /// NSEC record.
+    #[test]
+    fn find_nsec_covering_record_unrelated_zone() -> Result<(), ProtoError> {
+        subscribe();
+        // A zone-wrap NSEC record from a different zone.
+        let nsecs = [(
+            &Name::from_ascii("record.aaaaaa.")?,
+            &rdataNSEC::new(Name::from_ascii("aaaaaa.")?, [A, NSEC, RRSIG]),
+        )];
+
+        // This should fail to find a covering record since the the NSEC record and the target name
+        // are in different zones.
+        assert_eq!(
+            find_nsec_covering_record(&Name::from_ascii("zzzz.example.")?, &nsecs),
+            None
+        );
+
+        Ok(())
+    }
+
+    /// Regression test for forged-SOA NXDOMAIN attack.
+    ///
+    /// An attacker harvests a legitimate signed NSEC `a.zone. -> b.zone.` and
+    /// forges an unsigned SOA with owner `b.zone.` (the NSEC's next field).
+    /// The old code would treat the gap NSEC as the zone-wrap record because
+    /// `next == soa_name`, accepting the forged denial. The fix detects wrap
+    /// via `next <= owner` which is false for `b > a`, so the NSEC does NOT
+    /// cover the target and the proof must be Bogus.
+    #[test]
+    fn forged_soa_nxdomain_attack() -> Result<(), ProtoError> {
+        subscribe();
+
+        // Attacker-replayed NSEC: a.zone.test. -> b.zone.test.
+        // This is NOT a zone-wrap NSEC because b > a.
+        let nsec_name = Name::from_ascii("a.zone.test.")?;
+        let nsec_data = rdataNSEC::new(Name::from_ascii("b.zone.test.")?, [A, NSEC, RRSIG]);
+        let nsecs = [(&nsec_name, &nsec_data)];
+
+        // Target: target.zone.test. (canonically > b.zone.test.)
+        // The forged SOA has owner b.zone.test., so old code would match.
+        // With the fix, this NSEC does not cover the target.
+        let target = Name::from_ascii("target.zone.test.")?;
+        assert!(find_nsec_covering_record(&target, &nsecs).is_none());
+
+        // Full verify_nsec must also reject the forged denial.
+        // The attacker's forged SOA at b.zone.test. is not Proof::Secure,
+        // so find_soa_name won't return it. Even passing the forged SOA name
+        // directly, the proof should be Bogus.
+        assert_eq!(
+            verify_nsec(
+                &Query::new(Name::from_ascii("target.zone.test.")?, A),
+                Some(&Name::from_ascii("b.zone.test.")?),
+                ResponseCode::NXDomain,
+                &[],
+                &[(&nsec_name, &nsec_data)],
+            ),
+            Proof::Bogus
+        );
+
+        Ok(())
+    }
+
+    /// Ensure that the forged-SOA attack also fails for wildcard coverage.
+    #[test]
+    fn forged_soa_wildcard_attack() -> Result<(), ProtoError> {
+        subscribe();
+
+        // The attacker uses the same NSEC a.zone.test. -> b.zone.test. and
+        // a forged SOA at b.zone.test. to try to prove wildcard non-existence.
+        let nsec_name = Name::from_ascii("a.zone.test.")?;
+        let nsec_data = rdataNSEC::new(Name::from_ascii("b.zone.test.")?, [A, NSEC, RRSIG]);
+        let nsecs = [(&nsec_name, &nsec_data)];
+
+        // *.zone.test. is canonically > b.zone.test. so the old code would
+        // have treated the NSEC as covering it via the forged SOA match.
+        let wildcard = Name::from_ascii("*.zone.test.")?;
+        assert!(find_nsec_covering_record(&wildcard, &nsecs).is_none());
+
+        Ok(())
+    }
+
+    /// Regression test for GHSA-896p-wpw8-vf4r.
+    ///
+    /// This scenario involves a parent zone with a wildcard record, a child zone with a wildcard
+    /// record, and a network attacker that combines records retrieved from both name servers. The
+    /// response claims to be a wildcard expansion of the parent zone's wildcard record, for a query
+    /// that should instead have its response expanded from the child zone's wildcard record. It
+    /// includes the NSEC record from the parent that is at the delegation point to the child zone.
+    /// The issue was that the verifier accepted this NSEC record as a purported proof the child
+    /// zone's wildcard record doesn't exist, though it can't prove anything about names directly
+    /// descended from the delegation point.
+    ///
+    /// Parent zone:
+    ///
+    /// ```text
+    /// com. SOA ...
+    /// com. NS ...
+    /// com. NSEC *.com. NS SOA RRSIG NSEC
+    /// com. RRSIG SOA ...
+    /// com. RRSIG NS ...
+    /// com. RRSIG NSEC ...
+    /// *.com. A 192.0.2.1
+    /// *.com. NSEC example.com. A RRSIG NSEC
+    /// *.com. RRSIG A ...
+    /// *.com. RRSIG NSEC ...
+    /// example.com. NS ...
+    /// example.com. DS ...
+    /// example.com. NSEC foobar.com. NS DS RRSIG NSEC
+    /// example.com. RRSIG DS ...
+    /// example.com. RRSIG NSEC ...
+    /// foobar.com. NS ...
+    /// foobar.com. NSEC com. NS RRSIG NSEC
+    /// foobar.com. RRSIG NSEC ...
+    /// ```
+    ///
+    /// Child zone:
+    ///
+    /// ```text
+    /// example.com. SOA ...
+    /// example.com. NS ...
+    /// example.com. NSEC *.example.com. NS SOA RRSIG NSEC
+    /// example.com. RRSIG SOA ...
+    /// example.com. RRSIG NSEC ...
+    /// *.example.com. A 192.0.2.2
+    /// *.example.com. NSEC example.com. A RRSIG NSEC
+    /// *.example.com. RRSIG A ...
+    /// *.example.com. RRSIG NSEC ...
+    /// ```
+    #[test]
+    fn nsec_invalid_wildcard_expansion_parent_nsec_record() -> Result<(), ProtoError> {
+        subscribe();
+
+        let parent_zone = Name::parse("com.", None)?;
+        let child_zone = Name::parse("example.com.", None)?;
+        let qname = Name::parse("www.example.com.", None)?;
+        let query = Query::new(qname.clone(), A);
+        let answers = [
+            mark_secure(Record::from_rdata(
+                qname.clone(),
+                0,
+                RData::A(Ipv4Addr::new(192, 0, 2, 1).into()),
+            )),
+            mark_secure(Record::from_rdata(
+                qname.clone(),
+                0,
+                RData::DNSSEC(DNSSECRData::RRSIG(rdataRRSIG::from_sig(
+                    SigInput {
+                        type_covered: A,
+                        algorithm: Algorithm::ECDSAP256SHA256,
+                        num_labels: 1, // expanded from *.com.
+                        original_ttl: 0,
+                        sig_expiration: 0.into(),
+                        sig_inception: 0.into(),
+                        key_tag: 0,
+                        signer_name: parent_zone.clone(),
+                    },
+                    Vec::new(),
+                ))),
+            )),
+        ];
+        // Both of these NSEC records are taken from the parent zone.
+        let nsecs = [
+            // Matching record for com.
+            (
+                &parent_zone,
+                &rdataNSEC::new(Name::parse("*.com.", None)?, [NS, SOA, RRSIG, NSEC]),
+            ),
+            // Bogus proof of nonexistence of *.example.com.
+            (
+                &child_zone,
+                &rdataNSEC::new(Name::parse("foobar.com.", None)?, [NS, DS, RRSIG, NSEC]),
+            ),
+        ];
+
+        let result = verify_nsec(&query, None, ResponseCode::NoError, &answers, &nsecs);
+        assert_eq!(result, Proof::Bogus);
+
+        Ok(())
+    }
+
+    /// Set the proof on a record to Secure and return it.
+    fn mark_secure(mut record: Record) -> Record {
+        record.proof = Proof::Secure;
+        record
     }
 }

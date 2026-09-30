@@ -39,8 +39,9 @@ async fn name_error() {
 
             let (key, public_key) = generate_key();
             let catalog = example_zone_catalog(key);
+            let zone_name = Name::parse("example.", None).unwrap();
             let (mut client, _honest_server) =
-                setup_dnssec_client_server(catalog, &public_key).await;
+                setup_dnssec_client_server(catalog, &public_key, zone_name.into()).await;
 
             let query_name = Name::parse("ml.example.", None).unwrap();
             let query_type = RecordType::A;
@@ -91,8 +92,9 @@ async fn no_data_error() {
 
             let (key, public_key) = generate_key();
             let catalog = example_zone_catalog(key);
+            let zone_name = Name::parse("example.", None).unwrap();
             let (mut client, _honest_server) =
-                setup_dnssec_client_server(catalog, &public_key).await;
+                setup_dnssec_client_server(catalog, &public_key, zone_name.into()).await;
 
             let query_name = Name::parse("ns1.example.", None).unwrap();
             let query_type = RecordType::MX;
@@ -133,8 +135,9 @@ async fn wildcard_expansion() {
 
             let (key, public_key) = generate_key();
             let catalog = example_zone_catalog(key);
+            let zone_name = Name::parse("example.", None).unwrap();
             let (mut client, _honest_server) =
-                setup_dnssec_client_server(catalog, &public_key).await;
+                setup_dnssec_client_server(catalog, &public_key, zone_name.into()).await;
 
             let query_name = Name::parse("a.z.w.example.", None).unwrap();
             let query_type = RecordType::MX;
@@ -177,8 +180,9 @@ async fn wildcard_no_data_error() {
 
             let (key, public_key) = generate_key();
             let catalog = example_zone_catalog(key);
+            let zone_name = Name::parse("example.", None).unwrap();
             let (mut client, _honest_server) =
-                setup_dnssec_client_server(catalog, &public_key).await;
+                setup_dnssec_client_server(catalog, &public_key, zone_name.into()).await;
 
             let query_name = Name::parse("a.z.w.example.", None).unwrap();
             let query_type = RecordType::AAAA;
@@ -221,6 +225,15 @@ async fn wildcard_no_data_error() {
 }
 
 /// Based on RFC 4035 section B.8.
+///
+/// > A "no data" response for a QTYPE=DS query that was mistakenly sent to a name server for the
+/// > child zone.
+///
+/// It seems that this section is primarily present to describe how authoritative name servers
+/// should respond to queries when they are sent to the wrong server. Section C.8 reiterates that
+/// the query was sent to the wrong server, and the NSEC records reflect this fact through the SOA
+/// bit. No statement is made about how validating resolvers or validating forwarders should treat
+/// such a response.
 #[tokio::test(flavor = "current_thread")]
 async fn ds_child_zone_no_data_error() {
     tokio::task::LocalSet::new()
@@ -229,35 +242,20 @@ async fn ds_child_zone_no_data_error() {
 
             let (key, public_key) = generate_key();
             let catalog = example_zone_catalog(key);
+            let zone_name = Name::parse("example.", None).unwrap();
             let (mut client, _honest_server) =
-                setup_dnssec_client_server(catalog, &public_key).await;
+                setup_dnssec_client_server(catalog, &public_key, zone_name.into()).await;
 
+            // Check that this query fails validation, since it was sent to the wrong zone.
             let query_name = Name::parse("example.", None).unwrap();
             let query_type = RecordType::DS;
-            let response = client
+            client
                 .query(query_name.clone(), DNSClass::IN, query_type)
                 .await
-                .unwrap();
-            print_response(&response);
-            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+                .unwrap_err();
 
-            let nsec_count = response
-                .all_sections()
-                .filter(|record| record.record_type() == RecordType::NSEC)
-                .count();
-            assert_eq!(nsec_count, 1);
-
-            let dnskey_response = fetch_dnskey(&mut client).await;
-
-            // Proves the requested RR type does not exist.
-            test_exclude_nsec(
-                &query_name,
-                query_type,
-                &response,
-                &dnskey_response,
-                Name::parse("example.", None).unwrap(),
-            )
-            .await;
+            // Since the above query fails, there's nothing further we can test, so we skip excluding NSEC
+            // records.
         })
         .await
 }
@@ -290,7 +288,9 @@ async fn test_exclude_nsec(
         modified_response,
         dnskey_response.clone(),
     );
-    let (mut client, _mock_server) = setup_dnssec_client_server(mock, dnskey.public_key()).await;
+    let zone_name = Name::parse("example.", None).unwrap();
+    let (mut client, _mock_server) =
+        setup_dnssec_client_server(mock, dnskey.public_key(), zone_name.into()).await;
 
     let error = client
         .query(query_name.clone(), DNSClass::IN, query_type)

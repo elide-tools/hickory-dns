@@ -16,7 +16,7 @@ use crate::{
     error::ProtoResult,
     rr::{RData, RecordData, RecordDataDecodable, RecordType},
     serialize::{
-        binary::{BinDecoder, BinEncodable, BinEncoder, DecodeError, Restrict},
+        binary::{BinDecoder, BinEncodable, BinEncoder, DecodeError},
         txt::ParseError,
     },
 };
@@ -64,13 +64,14 @@ impl OPENPGPKEY {
     pub(crate) fn from_tokens<'i, I: Iterator<Item = &'i str>>(
         mut tokens: I,
     ) -> Result<Self, ParseError> {
-        let encoded_public_key = tokens.next().ok_or(ParseError::Message(
-            "OPENPGPKEY public key field is missing",
-        ))?;
+        let encoded_public_key = tokens
+            .next()
+            .ok_or_else(|| ParseError::from("OPENPGPKEY public key field is missing"))?;
         let public_key = data_encoding::BASE64.decode(encoded_public_key.as_bytes())?;
-        Some(Self::new(public_key))
-            .filter(|_| tokens.next().is_none())
-            .ok_or(ParseError::Message("too many fields for OPENPGPKEY"))
+        if tokens.next().is_some() {
+            return Err(ParseError::from("too many fields for OPENPGPKEY"));
+        }
+        Ok(Self::new(public_key))
     }
 }
 
@@ -81,10 +82,9 @@ impl BinEncodable for OPENPGPKEY {
 }
 
 impl<'r> RecordDataDecodable<'r> for OPENPGPKEY {
-    fn read_data(decoder: &mut BinDecoder<'r>, length: Restrict<u16>) -> Result<Self, DecodeError> {
-        let rdata_length = length.map(usize::from).unverified();
+    fn read_data(decoder: &mut BinDecoder<'r>) -> Result<Self, DecodeError> {
         let public_key =
-            decoder.read_vec(rdata_length)?.unverified(/*we do not enforce a specific format*/);
+            decoder.read_vec_to_end().unverified(/*we do not enforce a specific format*/);
         Ok(Self::new(public_key))
     }
 }

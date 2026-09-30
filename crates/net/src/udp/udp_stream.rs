@@ -403,7 +403,7 @@ mod tests {
             .run_until(async move {
                 subscribe();
                 let provider = TokioRuntimeProvider::new();
-                udp_stream_test(IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)), provider).await;
+                udp_stream_test(IpAddr::V6(Ipv6Addr::LOCALHOST), provider).await;
             })
             .await
     }

@@ -5,10 +5,9 @@
 // https://opensource.org/licenses/MIT>, at your option. This file may not be
 // copied, modified, or distributed except according to those terms.
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use futures_util::lock::Mutex;
 use rustls::server::ResolvesServerCert;
 use tokio::{net, task::JoinSet};
 use tracing::{debug, warn};
@@ -20,46 +19,61 @@ use super::{
 use crate::{
     net::{
         NetError,
-        quic::{DoqErrorCode, QuicServer, QuicStream, QuicStreams},
+        quic::{QuicServer, QuicStream, QuicStreams},
         xfer::Protocol,
     },
     proto::rr::Record,
+    server::optional_timeout,
     zone_handler::MessageResponse,
 };
 
 pub(super) async fn handle_quic(
     socket: net::UdpSocket,
+    handshake_timeout: Option<Duration>,
+    idle_timeout: Option<Duration>,
+    request_timeout: Option<Duration>,
     server_cert_resolver: Arc<dyn ResolvesServerCert>,
     cx: Arc<ServerContext<impl RequestHandler>>,
 ) -> Result<(), NetError> {
     debug!(?socket, "registered quic");
-    handle_quic_with_server(QuicServer::with_socket(socket, server_cert_resolver)?, cx).await
+    handle_quic_with_server(
+        QuicServer::with_socket(socket, server_cert_resolver)?,
+        handshake_timeout,
+        idle_timeout,
+        request_timeout,
+        cx,
+    )
+    .await
 }
 
 pub(super) async fn handle_quic_with_server(
     mut server: QuicServer,
+    handshake_timeout: Option<Duration>,
+    idle_timeout: Option<Duration>,
+    request_timeout: Option<Duration>,
     cx: Arc<ServerContext<impl RequestHandler>>,
 ) -> Result<(), NetError> {
     let mut inner_join_set = JoinSet::new();
     loop {
-        let shutdown = cx.shutdown.clone();
-        let (streams, src_addr) = tokio::select! {
-            result = server.next() => match result {
-                Ok(Some(c)) => c,
-                Ok(None) => continue,
-                Err(error) => {
-                    debug!(%error, "error receiving quic connection");
-                    continue;
-                }
-            },
-            _ = shutdown.cancelled() => {
-                // A graceful shutdown was initiated. Break out of the loop.
-                break;
-            },
+        let future = cx.shutdown.run_until_cancelled(server.next());
+        let Some(incoming_opt) = future.await else {
+            break; // A graceful shutdown was initiated. Break out of the loop.
+        };
+        let Some(incoming) = incoming_opt else {
+            break; // Connection is closed.
         };
 
-        // verify that the src address is safe for responses
-        // TODO: we're relying the quinn library to actually validate responses before we get here, but this check is still worth doing
+        // If the remote address isn't validated, send a retry packet to request that the client try
+        // connecting again, with address validation.
+        if !incoming.remote_address_validated() {
+            if let Err(error) = incoming.retry() {
+                warn!(%error, "could not send retry packet");
+            }
+            continue;
+        }
+
+        // Verify that the source address is safe for responses.
+        let src_addr = incoming.remote_address();
         if let Err(error) = sanitize_src_address(src_addr) {
             warn!(
                 %error, %src_addr,
@@ -68,12 +82,33 @@ pub(super) async fn handle_quic_with_server(
             continue;
         }
 
+        let connecting = match incoming.accept() {
+            Ok(connecting) => connecting,
+            Err(error) => {
+                debug!(%error, "error accepting incoming quic connection");
+                continue;
+            }
+        };
+
         let cx = cx.clone();
         inner_join_set.spawn_local(async move {
+            let handshake_future = QuicStreams::new(connecting);
+            let Ok(streams_result) = optional_timeout(handshake_timeout, handshake_future).await
+            else {
+                warn!("quic timeout expired during handshake");
+                return;
+            };
+            let streams = match streams_result {
+                Ok(streams) => streams,
+                Err(error) => {
+                    debug!(%error, "error completing incoming quic connection");
+                    return;
+                }
+            };
+
             debug!("starting quic stream request from: {src_addr}");
 
-            // TODO: need to consider timeout of total connect...
-            let result = quic_handler(streams, src_addr, cx).await;
+            let result = quic_handler(streams, src_addr, idle_timeout, request_timeout, cx).await;
 
             if let Err(error) = result {
                 warn!(%error, %src_addr, "quic stream processing failed")
@@ -89,6 +124,8 @@ pub(super) async fn handle_quic_with_server(
 pub(crate) async fn quic_handler(
     mut quic_streams: QuicStreams,
     src_addr: SocketAddr,
+    idle_timeout: Option<Duration>,
+    request_timeout: Option<Duration>,
     cx: Arc<ServerContext<impl RequestHandler>>,
 ) -> Result<(), NetError> {
     // TODO: we should make this configurable
@@ -96,41 +133,58 @@ pub(crate) async fn quic_handler(
 
     // Accept all inbound quic streams sent over the connection.
     loop {
-        let mut request_stream = tokio::select! {
-            result = quic_streams.next() => match result {
-                Some(Ok(next_request)) => next_request,
-                Some(Err(err)) => {
-                    warn!("error accepting request {}: {}", src_addr, err);
-                    return Err(err);
-                }
-                None => {
-                    break;
-                }
-            },
-            _ = cx.shutdown.cancelled() => {
-                // A graceful shutdown was initiated.
-                break;
-            },
+        let future = cx
+            .shutdown
+            .run_until_cancelled(optional_timeout(idle_timeout, quic_streams.next()));
+        let Some(timeout_result) = future.await else {
+            break; // A graceful shutdown was initiated.
+        };
+        let Ok(stream_option) = timeout_result else {
+            break; // Timeout elapsed while waiting for a request.
+        };
+        let Some(result) = stream_option else {
+            break;
+        };
+        let mut request_stream = match result {
+            Ok(next_request) => next_request,
+            Err(err) => {
+                warn!("error accepting request {}: {}", src_addr, err);
+                return Err(err);
+            }
         };
 
-        let request = request_stream.receive_bytes().await?;
+        let cx = cx.clone();
+        tokio::task::spawn_local(async move {
+            let Ok(request_res) =
+                optional_timeout(request_timeout, request_stream.receive_bytes()).await
+            else {
+                return; // Timeout while reading body.
+            };
+            let request = match request_res {
+                Ok(bytes_mut) => bytes_mut.freeze(),
+                Err(error) => {
+                    warn!(%error, %src_addr, "reading quic request failed");
+                    return;
+                }
+            };
 
-        debug!(
-            "Received bytes {} from {src_addr} {request:?}",
-            request.len()
-        );
+            debug!(
+                "Received bytes {} from {src_addr} {request:?}",
+                request.len()
+            );
 
-        let stream = Arc::new(Mutex::new(request_stream));
-        let responder = QuicResponseHandle(stream.clone());
-
-        cx.handle_request(request.freeze(), src_addr, Protocol::Quic, responder)
+            cx.handle_request(
+                request,
+                src_addr,
+                Protocol::Quic,
+                QuicResponseHandle(request_stream),
+            )
             .await;
+        });
 
         max_requests -= 1;
         if max_requests == 0 {
             warn!("exceeded request count, shutting down quic conn: {src_addr}");
-            // DOQ_NO_ERROR (0x0): No error. This is used when the connection or stream needs to be closed, but there is no error to signal.
-            stream.lock().await.stop(DoqErrorCode::NoError)?;
             break;
         }
         // we'll continue handling requests from here.
@@ -139,8 +193,7 @@ pub(crate) async fn quic_handler(
     Ok(())
 }
 
-#[derive(Clone)]
-struct QuicResponseHandle(Arc<Mutex<QuicStream>>);
+struct QuicResponseHandle(QuicStream);
 
 #[async_trait::async_trait(?Send)]
 impl ResponseHandler for QuicResponseHandle {
@@ -162,9 +215,9 @@ impl ResponseHandler for QuicResponseHandle {
         let bytes = Bytes::from(bytes);
 
         debug!("sending quic response: {}", bytes.len());
-        let mut lock = self.0.lock().await;
-        lock.send_bytes(bytes).await?;
-        lock.finish().await?;
+        let stream = &mut self.0;
+        stream.send_bytes(bytes).await?;
+        stream.finish().await?;
 
         Ok(info)
     }

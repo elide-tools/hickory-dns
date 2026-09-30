@@ -15,10 +15,14 @@ use tracing::{debug, error, info, trace, warn};
 #[cfg(feature = "metrics")]
 use crate::metrics::CatalogMetrics;
 #[cfg(feature = "__dnssec")]
+use crate::net::{DnsError, NetError};
+#[cfg(all(feature = "__dnssec", feature = "recursor"))]
+use crate::resolver::recursor;
+#[cfg(feature = "__dnssec")]
 use crate::{
     dnssec::NxProofKind,
     proto::{
-        dnssec::{DnssecSummary, rdata::DNSSECRData},
+        dnssec::{DnssecSummary, Proof, rdata::DNSSECRData},
         rr::RData,
         serialize::binary::BinEncoder,
     },
@@ -29,7 +33,7 @@ use crate::{
     proto::{
         op::{Edns, LowerQuery, Message, MessageType, Metadata, OpCode, ResponseCode},
         rr::{
-            LowerName, RecordSet, RecordType,
+            LowerName, Record, RecordType,
             rdata::opt::{EdnsCode, EdnsOption, NSIDPayload},
         },
     },
@@ -38,11 +42,6 @@ use crate::{
         AuthLookup, LookupControlFlow, LookupError, LookupOptions, LookupRecords,
         MessageResponseBuilder, ZoneHandler, ZoneType,
     },
-};
-#[cfg(all(feature = "__dnssec", feature = "recursor"))]
-use crate::{
-    net::{DnsError, NetError},
-    resolver::recursor,
 };
 
 /// Set of zones and zone handlers available to this server.
@@ -78,7 +77,8 @@ impl RequestHandler for Catalog {
             // check our version against the request
             // TODO: what version are we?
             let our_version = 0;
-            resp_edns.set_dnssec_ok(true);
+            #[cfg(feature = "__dnssec")]
+            resp_edns.set_dnssec_ok(req_edns.flags().dnssec_ok);
             resp_edns.set_max_payload(req_edns.max_payload().max(512));
             resp_edns.set_version(our_version);
 
@@ -426,7 +426,7 @@ impl Catalog {
                 request,
                 response_edns,
                 now,
-                response_handle.clone(),
+                response_handle,
             )
             .await
         } else {
@@ -435,7 +435,7 @@ impl Catalog {
                 handlers,
                 request,
                 response_edns,
-                response_handle.clone(),
+                response_handle,
                 #[cfg(feature = "metrics")]
                 &self.metrics,
             )
@@ -1045,13 +1045,18 @@ async fn build_forwarded_response(
         return message;
     }
 
-    enum Answer {
-        Normal(AuthLookup),
-        NoRecords(AuthLookup),
+    #[derive(Default)]
+    struct ResponseParts {
+        answers: AuthLookup,
+        soa: Option<Record>,
+        authorities: AuthLookup,
+        additionals: AuthLookup,
+        #[cfg(feature = "__dnssec")]
+        nsec_proof: Option<Proof>,
     }
 
     #[cfg_attr(not(feature = "__dnssec"), allow(unused_mut))]
-    let (mut answers, authorities, additionals) = match response {
+    let mut rsp = match response {
         #[cfg(feature = "resolver")]
         Ok(AuthLookup::Resolved(lookup)) => {
             // Extract each section from the Lookup to preserve section structure
@@ -1062,13 +1067,17 @@ async fn build_forwarded_response(
             let additionals =
                 AuthLookup::answers(LookupRecords::Section(lookup.additionals().to_vec()), None);
 
-            (Answer::Normal(answers), authorities, additionals)
+            ResponseParts {
+                answers,
+                authorities,
+                additionals,
+                ..ResponseParts::default()
+            }
         }
-        Ok(l) => (
-            Answer::Normal(l),
-            AuthLookup::default(),
-            AuthLookup::default(),
-        ),
+        Ok(answers) => ResponseParts {
+            answers,
+            ..ResponseParts::default()
+        },
         Err(e) if e.is_no_records_found() || e.is_nx_domain() => {
             debug!(error = ?e, "error resolving");
 
@@ -1107,20 +1116,17 @@ async fn build_forwarded_response(
 
             if let Some(soa) = e.into_soa() {
                 let soa = soa.into_record_of_rdata();
-                let record_set = Arc::new(RecordSet::from(soa));
-                let records = LookupRecords::new(LookupOptions::default(), record_set);
 
-                (
-                    Answer::NoRecords(AuthLookup::answers(records, None)),
+                ResponseParts {
+                    soa: Some(soa),
                     authorities,
-                    AuthLookup::default(),
-                )
+                    ..ResponseParts::default()
+                }
             } else {
-                (
-                    Answer::Normal(AuthLookup::default()),
+                ResponseParts {
                     authorities,
-                    AuthLookup::default(),
-                )
+                    ..ResponseParts::default()
+                }
             }
         }
         #[cfg(all(feature = "__dnssec", feature = "recursor"))]
@@ -1133,30 +1139,31 @@ async fn build_forwarded_response(
 
             if let Some(soa) = response.soa() {
                 let soa = soa.to_owned().into_record_of_rdata();
-                let record_set = Arc::new(RecordSet::from(soa));
-                let records = LookupRecords::new(LookupOptions::default(), record_set);
 
-                (
-                    Answer::NoRecords(AuthLookup::answers(records, None)),
-                    AuthLookup::default(),
-                    AuthLookup::default(),
-                )
+                ResponseParts {
+                    soa: Some(soa),
+                    nsec_proof: Some(proof),
+                    ..ResponseParts::default()
+                }
             } else {
-                (
-                    Answer::Normal(AuthLookup::default()),
-                    AuthLookup::default(),
-                    AuthLookup::default(),
-                )
+                ResponseParts {
+                    nsec_proof: Some(proof),
+                    ..ResponseParts::default()
+                }
+            }
+        }
+        #[cfg(feature = "__dnssec")]
+        Err(LookupError::NetError(NetError::Dns(DnsError::DnssecBogus))) => {
+            response_meta.response_code = ResponseCode::ServFail;
+            ResponseParts {
+                nsec_proof: Some(Proof::Bogus),
+                ..ResponseParts::default()
             }
         }
         Err(e) => {
             response_meta.response_code = ResponseCode::ServFail;
             debug!(error = ?e, "error resolving");
-            (
-                Answer::Normal(AuthLookup::default()),
-                AuthLookup::default(),
-                AuthLookup::default(),
-            )
+            ResponseParts::default()
         }
     };
 
@@ -1187,8 +1194,8 @@ async fn build_forwarded_response(
         //
         // we may want to interpret (B) as allowed ("MAY be skipped") as a form of optimization in
         // the future to reduce the number of network transactions that a CD=1 query needs.
-        match &mut answers {
-            Answer::Normal(answers) => match DnssecSummary::from_records(answers.iter()) {
+        if rsp.soa.is_none() {
+            match summarize_proofs(rsp.answers.iter(), rsp.nsec_proof) {
                 DnssecSummary::Secure
                     if (request_meta.authentic_data || lookup_options.dnssec_ok) =>
                 {
@@ -1198,11 +1205,14 @@ async fn build_forwarded_response(
                 DnssecSummary::Bogus if !request_meta.checking_disabled => {
                     response_meta.response_code = ResponseCode::ServFail;
                     // do not return Bogus records when CD=0
-                    *answers = AuthLookup::default();
+                    rsp.answers = AuthLookup::default();
                 }
                 _ => {}
-            },
-            Answer::NoRecords(soa) => match DnssecSummary::from_records(authorities.iter()) {
+            }
+        } else {
+            let dnssec_summary =
+                summarize_proofs(rsp.soa.iter().chain(rsp.authorities.iter()), rsp.nsec_proof);
+            match dnssec_summary {
                 DnssecSummary::Secure
                     if (request_meta.authentic_data || lookup_options.dnssec_ok) =>
                 {
@@ -1212,29 +1222,38 @@ async fn build_forwarded_response(
                 DnssecSummary::Bogus if !request_meta.checking_disabled => {
                     response_meta.response_code = ResponseCode::ServFail;
                     // do not return Bogus records when CD=0
-                    *soa = AuthLookup::default();
                     trace!("clearing SOA record from response");
+                    rsp.soa = None;
                 }
                 _ => {}
-            },
+            }
         }
     }
 
     message.metadata = response_meta;
 
-    match answers {
-        Answer::Normal(answers) => {
-            message.answers.extend(answers.iter().cloned());
-        }
-        Answer::NoRecords(soa) => {
-            message.authorities.extend(soa.iter().cloned());
-        }
+    message.answers.extend(rsp.answers.iter().cloned());
+    if let Some(soa) = rsp.soa {
+        message.authorities.push(soa);
     }
-    message.authorities.extend(authorities.iter().cloned());
-    message.additionals.extend(additionals.iter().cloned());
+    message.authorities.extend(rsp.authorities.iter().cloned());
+    message.additionals.extend(rsp.additionals.iter().cloned());
 
     // Strip DNSSEC records from all applicable sections based on the DNSSEC OK setting.
     message.maybe_strip_dnssec_records(lookup_options.dnssec_ok)
+}
+
+/// Summarize proofs from individual records and an optional separate nonexistence proof result.
+#[cfg(feature = "__dnssec")]
+fn summarize_proofs<'a>(
+    records: impl Iterator<Item = &'a Record>,
+    nsec_proof: Option<Proof>,
+) -> DnssecSummary {
+    let mut dnssec_summary = DnssecSummary::from_records(records);
+    if let Some(proof) = nsec_proof {
+        dnssec_summary = dnssec_summary.update(proof);
+    }
+    dnssec_summary
 }
 
 #[cfg(all(test, feature = "resolver"))]
@@ -1247,7 +1266,7 @@ mod tests {
     use crate::proto::{
         op::{MessageType, OpCode, Query},
         rr::{
-            Name, RData, Record, RecordType,
+            Name, RData, Record, RecordSet, RecordType,
             rdata::{A, SOA},
         },
     };

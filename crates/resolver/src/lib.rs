@@ -11,8 +11,8 @@
 //! desired is to use the Host OS' resolver, generally in the system's libc, then the
 //! `std::net::ToSocketAddrs` variant over `&str` should be used.
 //!
-//! Unlike the `hickory-client`, this tries to provide a simpler interface to perform DNS
-//! queries. For update options, i.e. Dynamic DNS, the `hickory-client` crate must be used
+//! Unlike the `Client`, this tries to provide a simpler interface to perform DNS
+//! queries. For update options, i.e. Dynamic DNS, the `Client` API must be used
 //! instead. The Resolver library is capable of searching multiple domains (this can be disabled by
 //! using an FQDN during lookup), dual-stack IPv4/IPv6 lookups, performing chained CNAME lookups,
 //! and features connection metric tracking for attempting to pick the best upstream DNS resolver.
@@ -101,12 +101,12 @@
 //! # use tokio::runtime::Runtime;
 //! # use hickory_resolver::Resolver;
 //! # use hickory_resolver::net::runtime::TokioRuntimeProvider;
-//! # use hickory_resolver::config::ResolverConfig;
+//! # use hickory_resolver::config::{ResolverConfig, GOOGLE};
 //! #
 //! # let mut io_loop = Runtime::new().unwrap();
 //! #
 //! # let resolver = Resolver::builder_with_config(
-//! #     ResolverConfig::default(),
+//! #     ResolverConfig::udp_and_tcp(&GOOGLE),
 //! #     TokioRuntimeProvider::default()
 //! # ).build().unwrap();
 //! # io_loop.block_on(async {
@@ -130,17 +130,22 @@
 //!
 //! The following DNS protocols are optionally supported:
 //!
-//! - Enable `tls` for DNS over TLS (DoT)
-//! - Enable `https-rustls` for DNS over HTTP/2 (DoH)
-//! - Enable `quic` for DNS over QUIC (DoQ)
-//! - Enable `h3` for DNS over HTTP/3 (DoH3)
+//! Features requiring cryptography require selecting a specific cryptography
+//! provider. See the [project README] for more information.
+//!
+//! [project README]: https://github.com/hickory-dns/hickory-dns#cryptography-provider
+//!
+//! - Enable `tls-aws-lc-rs` or `tls-ring` for DNS over TLS (DoT)
+//! - Enable `https-aws-lc-rs` or `https-ring` for DNS over HTTP/2 (DoH)
+//! - Enable `quic-aws-lc-rs` or `quic-ring` for DNS over QUIC (DoQ)
+//! - Enable `h3-aws-lc-rs` or `h3-ring` for DNS over HTTP/3 (DoH3)
 //!
 //! ### Example
 //!
-//! Enable the TLS library through the dependency on `hickory-resolver`:
+//! Enable a TLS cryptography provider through the dependency on `hickory-resolver`:
 //!
 //! ```toml
-//! hickory-resolver = { version = "*", features = ["tls"] }
+//! hickory-resolver = { version = "*", features = ["tls-aws-lc-rs"] }
 //! ```
 //!
 //! A default TLS configuration is available for Cloudflare's `1.1.1.1` DNS service (Quad9 as

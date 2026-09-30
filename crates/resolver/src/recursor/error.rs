@@ -9,8 +9,7 @@
 
 #![deny(missing_docs)]
 
-use std::io;
-use std::sync::Arc;
+use std::{borrow::Cow, io, sync::Arc};
 
 use thiserror::Error;
 use tracing::warn;
@@ -38,13 +37,9 @@ pub enum RecursorError {
         record_type: RecordType,
     },
 
-    /// An error with an arbitrary message, referenced as &'static str
+    /// An error with an arbitrary message
     #[error("{0}")]
-    Message(&'static str),
-
-    /// An error with an arbitrary message, stored as String
-    #[error("{0}")]
-    Msg(String),
+    Message(Cow<'static, str>),
 
     /// Upstream DNS authority returned an empty RRset
     #[error("negative response")]
@@ -73,6 +68,10 @@ pub enum RecursorError {
         /// Number of queries that were made
         count: usize,
     },
+
+    /// The per-request upstream-query budget was exhausted before resolution completed.
+    #[error("per-request query budget exceeded")]
+    QueryBudgetExceeded,
 }
 
 impl RecursorError {
@@ -130,16 +129,18 @@ impl From<NetError> for RecursorError {
             return Self::Net(e);
         };
 
-        if let Some(ns) = no_records.ns {
-            Self::ForwardNS(ns)
-        } else {
-            Self::Negative(AuthorityData {
+        // An NXDOMAIN answer denies the whole subtree below the queried name (RFC 8020), so NS
+        // records in its authority section are not a referral to follow.
+        let nx_domain = matches!(no_records.response_code, ResponseCode::NXDomain);
+        match no_records.ns {
+            Some(ns) if !nx_domain => Self::ForwardNS(ns),
+            _ => Self::Negative(AuthorityData {
                 query: no_records.query,
                 soa: no_records.soa,
                 no_records_found: true,
-                nx_domain: matches!(no_records.response_code, ResponseCode::NXDomain),
+                nx_domain,
                 authorities: no_records.authorities,
-            })
+            }),
         }
     }
 }
@@ -161,13 +162,13 @@ impl From<ProtoError> for RecursorError {
 
 impl From<String> for RecursorError {
     fn from(msg: String) -> Self {
-        Self::Msg(msg)
+        Self::Message(msg.into())
     }
 }
 
 impl From<&'static str> for RecursorError {
     fn from(msg: &'static str) -> Self {
-        Self::Message(msg)
+        Self::Message(msg.into())
     }
 }
 
@@ -179,14 +180,14 @@ impl Clone for RecursorError {
                 count: *count,
                 record_type: *record_type,
             },
-            Message(msg) => Message(msg),
-            Msg(msg) => Msg(msg.clone()),
+            Message(msg) => Message(msg.clone()),
             Negative(ns) => Negative(ns.clone()),
             ForwardNS(ns) => ForwardNS(ns.clone()),
             Io(io) => Io(io::Error::from(io.kind())),
             Net(net) => Net(net.clone()),
             Timeout => Self::Timeout,
             RecursionLimitExceeded { count } => RecursionLimitExceeded { count: *count },
+            QueryBudgetExceeded => QueryBudgetExceeded,
         }
     }
 }

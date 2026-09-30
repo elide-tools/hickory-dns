@@ -16,7 +16,7 @@ use crate::{
 
 /// A handler for send a response to a client
 #[async_trait::async_trait(?Send)]
-pub trait ResponseHandler: Clone + Unpin + 'static {
+pub trait ResponseHandler: Unpin + 'static {
     // TODO: add associated error type
     //type Error;
 

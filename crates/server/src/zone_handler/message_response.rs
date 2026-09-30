@@ -8,7 +8,7 @@
 use tracing::{debug, error};
 
 use crate::{
-    net::{udp::MAX_RECEIVE_BUFFER_SIZE, xfer::Protocol},
+    net::xfer::Protocol,
     proto::{
         ProtoError,
         op::{
@@ -89,8 +89,9 @@ where
         encoder.set_max_size(match protocol {
             Protocol::Udp => match &self.edns {
                 Some(edns) => edns.max_payload(),
-                // No EDNS, use the recommended max from RFC 6891
-                None => MAX_RECEIVE_BUFFER_SIZE as u16,
+                // No EDNS, so the requestor advertised no buffer and RFC 1035 section 4.2.1
+                // restricts the message to 512 bytes
+                None => 512,
             },
             _ => u16::MAX,
         });
@@ -387,6 +388,73 @@ mod tests {
         assert!(response.authorities.len() > 1);
     }
 
+    /// A response with no OPT record answers a request that had none, so RFC 1035 section 4.2.1
+    /// applies and the message may not exceed 512 bytes.
+    #[test]
+    fn test_non_edns_udp_response_is_bounded_at_512() {
+        let answer = Record::from_rdata(
+            Name::from_str("www.example.com.").unwrap(),
+            0,
+            RData::A(Ipv4Addr::new(93, 184, 215, 14).into()),
+        );
+
+        let request = MessageRequest::mock(
+            Metadata::new(10, MessageType::Query, OpCode::Query),
+            Query::root(),
+        );
+        assert_eq!(request.max_payload(), 512);
+
+        let response = MessageResponseBuilder::from_message_request(&request).build(
+            Metadata::new(10, MessageType::Response, OpCode::Query),
+            iter::repeat(&answer),
+            [],
+            [],
+            [],
+        );
+
+        let (_info, buf) = response.encode(Protocol::Udp).expect("failed to encode");
+        assert!(buf.len() <= 512, "response was {} bytes", buf.len());
+
+        let response = Message::from_vec(&buf).expect("failed to decode");
+        assert!(response.metadata.truncation);
+        assert!(response.answers.len() > 1);
+    }
+
+    /// RFC 6891 section 7 requires the OPT record to be present even when the response is
+    /// truncated, so answers have to give way to it rather than the other way around.
+    #[test]
+    fn test_opt_record_is_kept_when_truncating() {
+        let answer = Record::from_rdata(
+            Name::from_str("www.example.com.").unwrap(),
+            0,
+            RData::A(Ipv4Addr::new(93, 184, 215, 14).into()),
+        );
+
+        let mut edns = Edns::new();
+        edns.set_max_payload(512);
+
+        let request = MessageRequest::mock(
+            Metadata::new(10, MessageType::Query, OpCode::Query),
+            Query::root(),
+        );
+        let mut response = MessageResponseBuilder::from_message_request(&request).build(
+            Metadata::new(10, MessageType::Response, OpCode::Query),
+            iter::repeat(&answer),
+            [],
+            [],
+            [],
+        );
+        response.set_edns(&edns);
+
+        let (_info, buf) = response.encode(Protocol::Udp).expect("failed to encode");
+        assert!(buf.len() <= 512, "response was {} bytes", buf.len());
+
+        let response = Message::from_vec(&buf).expect("failed to decode");
+        assert!(response.metadata.truncation);
+        assert!(response.answers.len() > 1);
+        assert!(response.edns.is_some(), "OPT record was dropped");
+    }
+
     // https://github.com/hickory-dns/hickory-dns/issues/2210
     // If a client sends this DNS request to the hickory 0.24.0 DNS server:
     //
@@ -434,7 +502,7 @@ mod tests {
         let header = Header::read(&mut decoder).unwrap();
         let msg = MessageRequest::read(&mut decoder, header).unwrap();
 
-        eprintln!("query: {:?}", &*msg.queries);
+        eprintln!("query: {:?}", *msg.queries);
 
         MessageResponseBuilder::new(&msg.queries, None)
             .build_no_records(Metadata::response_from_request(&msg.metadata))

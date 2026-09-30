@@ -10,11 +10,11 @@
 #![cfg(feature = "blocklist")]
 
 use std::{
-    collections::HashMap,
+    collections::HashSet,
     fs::File,
     io::{self, Read},
     net::{Ipv4Addr, Ipv6Addr},
-    path::Path,
+    path::{Path, PathBuf},
     str::FromStr,
     time::{Duration, Instant},
 };
@@ -36,6 +36,7 @@ use crate::{
     },
     resolver::lookup::Lookup,
     server::{Request, RequestInfo},
+    store::rooted,
     zone_handler::{
         AuthLookup, AxfrPolicy, LookupControlFlow, LookupError, LookupOptions, ZoneHandler,
         ZoneTransfer, ZoneType,
@@ -65,13 +66,13 @@ use crate::{
 /// to drop queries pre-emptively, as in the first example.
 pub struct BlocklistZoneHandler {
     origin: LowerName,
-    blocklist: HashMap<LowerName, bool>,
+    blocklist: HashSet<LowerName>,
     wildcard_match: bool,
     min_wildcard_depth: u8,
     sinkhole_ipv4: Ipv4Addr,
     sinkhole_ipv6: Ipv6Addr,
     ttl: u32,
-    block_message: Option<String>,
+    block_message: Option<TXT>,
     consult_action: BlocklistConsultAction,
     log_clients: bool,
     #[cfg(feature = "metrics")]
@@ -89,53 +90,53 @@ impl BlocklistZoneHandler {
 
         let mut handler = Self {
             origin: origin.into(),
-            blocklist: HashMap::new(),
+            blocklist: HashSet::new(),
             wildcard_match: config.wildcard_match,
             min_wildcard_depth: config.min_wildcard_depth,
             sinkhole_ipv4: config.sinkhole_ipv4.unwrap_or(Ipv4Addr::UNSPECIFIED),
             sinkhole_ipv6: config.sinkhole_ipv6.unwrap_or(Ipv6Addr::UNSPECIFIED),
             ttl: config.ttl,
-            block_message: config.block_message,
+            block_message: match config.block_message {
+                Some(msg) => match TXT::new([msg.into_boxed_str()].into_iter()) {
+                    Ok(txt) => Some(txt),
+                    Err(e) => {
+                        return Err(format!(
+                            "unable to create TXT record from block message: {e:?}"
+                        ));
+                    }
+                },
+                None => None,
+            },
             consult_action: config.consult_action,
             log_clients: config.log_clients,
             #[cfg(feature = "metrics")]
             metrics: BlocklistMetrics::new(),
         };
 
-        let base_dir = match base_dir {
-            Some(dir) => dir.display(),
-            None => {
-                return Err(format!(
-                    "invalid blocklist (zone directory) base path specified: '{base_dir:?}'"
-                ));
-            }
-        };
-
         // Load block lists into the block table cache for this zone handler.
         for bl in &config.lists {
-            info!("adding blocklist {bl}");
-
-            let file = match File::open(format!("{base_dir}/{bl}")) {
+            info!("adding blocklist {}", bl.display());
+            let bl = rooted(bl, base_dir);
+            let file = match File::open(&bl) {
                 Ok(file) => file,
                 Err(e) => {
                     return Err(format!(
-                        "unable to open blocklist file {base_dir}/{bl}: {e:?}"
+                        "unable to open blocklist file {}: {e:?}",
+                        bl.display()
                     ));
                 }
             };
 
             if let Err(e) = handler.add(file) {
                 return Err(format!(
-                    "unable to add data from blocklist {base_dir}/{bl}: {e:?}"
+                    "unable to add data from blocklist {}: {e:?}",
+                    bl.display()
                 ));
             }
         }
 
         #[cfg(feature = "metrics")]
-        handler
-            .metrics
-            .entries
-            .set(handler.blocklist.keys().len() as f64);
+        handler.metrics.entries.set(handler.blocklist.len() as f64);
 
         Ok(handler)
     }
@@ -167,7 +168,7 @@ impl BlocklistZoneHandler {
     ///
     /// # Example
     /// ```
-    /// use std::{fs::File, net::{Ipv4Addr, Ipv6Addr}, path::Path, str::FromStr, sync::Arc};
+    /// use std::{fs::File, net::{Ipv4Addr, Ipv6Addr}, path::{Path, PathBuf}, str::FromStr, sync::Arc};
     /// use hickory_proto::rr::{LowerName, RecordType, Name};
     /// use hickory_server::{
     ///     store::blocklist::*,
@@ -179,7 +180,7 @@ impl BlocklistZoneHandler {
     ///     let config = BlocklistConfig {
     ///         wildcard_match: true,
     ///         min_wildcard_depth: 2,
-    ///         lists: vec!["default/blocklist.txt".to_string()],
+    ///         lists: vec![PathBuf::from("default/blocklist.txt")],
     ///         sinkhole_ipv4: None,
     ///         sinkhole_ipv6: None,
     ///         block_message: None,
@@ -239,16 +240,16 @@ impl BlocklistZoneHandler {
                 None => entry,
             };
 
-            let Ok(mut name) = LowerName::from_str(name) else {
-                warn!("unable to derive LowerName for blocklist entry '{name}'; skipping entry");
+            let Ok(mut name) = Name::from_str(name) else {
+                warn!("unable to parse Name for blocklist entry '{name}'; skipping entry");
                 continue;
             };
 
             trace!("inserting blocklist entry {name}");
 
-            // The boolean value is not significant; only the key is used.
             name.set_fqdn(true);
-            self.blocklist.insert(name, true);
+            let lower_name = LowerName::from(name);
+            self.blocklist.insert(lower_name);
         }
 
         Ok(())
@@ -286,7 +287,7 @@ impl BlocklistZoneHandler {
 
         match_list
             .iter()
-            .any(|entry| self.blocklist.contains_key(entry))
+            .any(|entry| self.blocklist.contains(entry))
     }
 
     /// Generate a BlocklistLookup to return on a blocklist match.  This will return a lookup with
@@ -312,7 +313,7 @@ impl BlocklistZoneHandler {
             records.push(Record::from_rdata(
                 name.clone(),
                 self.ttl,
-                RData::TXT(TXT::new(vec![block_message.clone()])),
+                RData::TXT(block_message.clone()),
             ));
         }
 
@@ -499,9 +500,8 @@ pub struct BlocklistConfig {
     /// or *.com that might block many more hosts than intended.
     pub min_wildcard_depth: u8,
 
-    /// Block lists to load.  These should be specified as relative (to the server zone directory)
-    /// paths in the config file.
-    pub lists: Vec<String>,
+    /// Block lists to load.  A relative path is relative to the server zone directory.
+    pub lists: Vec<PathBuf>,
 
     /// IPv4 sinkhole IP. This is the IP that is returned when a blocklist entry is matched for an
     /// A query. If unspecified, an implementation-provided default will be used.
@@ -550,7 +550,7 @@ impl Default for BlocklistConfig {
 mod test {
     use std::{
         net::{Ipv4Addr, Ipv6Addr},
-        path::Path,
+        path::{Path, PathBuf},
         str::FromStr,
         sync::Arc,
     };
@@ -574,7 +574,7 @@ mod test {
                 let config = BlocklistConfig {
                     wildcard_match: true,
                     min_wildcard_depth: 2,
-                    lists: vec!["default/blocklist.txt".to_string()],
+                    lists: vec![PathBuf::from("default/blocklist.txt")],
                     sinkhole_ipv4: None,
                     sinkhole_ipv6: None,
                     block_message: None,
@@ -624,7 +624,7 @@ mod test {
                 let config = BlocklistConfig {
                     min_wildcard_depth: 2,
                     wildcard_match: false,
-                    lists: vec!["default/blocklist.txt".to_string()],
+                    lists: vec![PathBuf::from("default/blocklist.txt")],
                     sinkhole_ipv4: Some(Ipv4Addr::new(192, 0, 2, 1)),
                     sinkhole_ipv6: Some(Ipv6Addr::new(0, 0, 0, 0, 0xc0, 0, 2, 1)),
                     block_message: Some(String::from("blocked")),
@@ -663,7 +663,7 @@ mod test {
                 let config = BlocklistConfig {
                     min_wildcard_depth: 2,
                     wildcard_match: false,
-                    lists: vec!["default/blocklist.txt".to_string()],
+                    lists: vec![PathBuf::from("default/blocklist.txt")],
                     sinkhole_ipv4: Some(Ipv4Addr::new(192, 0, 2, 1)),
                     sinkhole_ipv6: Some(Ipv6Addr::new(0, 0, 0, 0, 0xc0, 0, 2, 1)),
                     block_message: Some(String::from("blocked")),
@@ -699,7 +699,7 @@ mod test {
                 let config = BlocklistConfig {
                     min_wildcard_depth: 2,
                     wildcard_match: true,
-                    lists: vec!["default/blocklist3.txt".to_string()],
+                    lists: vec![PathBuf::from("default/blocklist3.txt")],
                     sinkhole_ipv4: Some(Ipv4Addr::new(192, 0, 2, 1)),
                     sinkhole_ipv6: Some(Ipv6Addr::new(0, 0, 0, 0, 0xc0, 0, 2, 1)),
                     block_message: Some(String::from("blocked")),
@@ -759,7 +759,7 @@ mod test {
         let config = BlocklistConfig {
             wildcard_match: true,
             min_wildcard_depth: 2,
-            lists: vec!["default/blocklist.txt".to_string()],
+            lists: vec![PathBuf::from("default/blocklist.txt")],
             sinkhole_ipv4: None,
             sinkhole_ipv6: None,
             block_message: None,
@@ -791,6 +791,27 @@ mod test {
         .expect("unable to create config");
 
         assert_eq!(zh.entry_count(), 0);
+    }
+
+    #[test]
+    fn test_blocklist_file_absolute_path() {
+        subscribe();
+
+        let mut abs_blocklist_path =
+            PathBuf::from_str(env!("CARGO_MANIFEST_DIR")).expect("valid path");
+        abs_blocklist_path.push("../../tests/test-data/test_configs/default/blocklist.txt");
+
+        let config = BlocklistConfig {
+            lists: vec![abs_blocklist_path],
+            ..Default::default()
+        };
+
+        BlocklistZoneHandler::try_from_config(
+            Name::root(),
+            config,
+            Some(Path::new("/some/where/non-existent")),
+        )
+        .expect("configuration is valid");
     }
 
     async fn basic_test(

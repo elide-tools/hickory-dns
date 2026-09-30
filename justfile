@@ -41,7 +41,7 @@ https-aws-lc-rs: (default "--features=https-aws-lc-rs" "--ignore=\\{hickory-prot
 quic-aws-lc-rs: (default "--features=quic-aws-lc-rs" "--ignore=\\{hickory-proto,test-support,test-server\\}")
 
 # Check, build, and test all crates with h3-aws-lc-rs enabled
-h3-aws-lc-rs: (default "--features=h3-aws-lc-rs" "--ignore=\\{hickory-proto,hickory-dns,hickory-client,test-support,test-server\\}")
+h3-aws-lc-rs: (default "--features=h3-aws-lc-rs" "--ignore=\\{hickory-proto,test-support,test-server\\}")
 
 # Check, build, and test all crates with tls-ring enabled
 tls-ring: (default "--features=tls-ring" "--ignore=\\{hickory-proto,test-support,test-server\\}")
@@ -53,7 +53,7 @@ https-ring: (default "--features=https-ring" "--ignore=\\{hickory-proto,test-sup
 quic-ring: (default "--features=quic-ring" "--ignore=\\{hickory-proto,test-support,test-server\\}")
 
 # Check, build, and test all crates with h3-ring enabled
-h3-ring: (default "--features=h3-ring" "--ignore=\\{hickory-proto,hickory-dns,hickory-client,test-support,test-server\\}")
+h3-ring: (default "--features=h3-ring" "--ignore=\\{hickory-proto,test-support,test-server\\}")
 
 # Check, build, and test all crates with dnssec-aws-lc-rs enabled
 dnssec-aws-lc-rs: (default "--features=dnssec-aws-lc-rs" "--ignore=\\{test-support,test-server\\}")
@@ -156,14 +156,6 @@ coverage-lcov: coverage
     export LLVM_PROFILE_FILE={{COV_LLVM_PROFILE_FILE}}
 
     cargo +nightly llvm-cov report --doctests --lcov --output-path {{join(COV_OUTPUT_DIR, "lcov.info")}}
-
-# (Re)generates Test Certificates, if tests are failing, this needs to be run yearly
-[unix]
-generate-test-certs: init-openssl
-    cd {{TEST_DATA}} && rm -f ca.key ca.pem cert.key cert-key.pkcs8 cert.csr cert.pem cert.p12
-    scripts/gen_certs.sh
-    cd {{TEST_DATA}}/test_configs/sec && rm -f example.key example.key.pem example.cert example.cert.pem example.p12
-    cd {{TEST_DATA}}/test_configs/sec && ./gen-keys.sh
 
 # Publish all crates
 publish:
@@ -287,16 +279,6 @@ cross-build target:
 # tests the resolver for android
 cross-test target package:
     cross test --target {{target}} --package {{package}}
-
-[private]
-[macos]
-init-openssl:
-    openssl version || brew install openssl@1.1
-
-[private]
-[linux]
-init-openssl:
-    openssl version
 
 # Check for the cargo-workspaces command, install if it does not exist
 init-cargo-workspaces:

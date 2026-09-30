@@ -117,7 +117,7 @@ impl BinEncodable for RecordTypeSet {
 }
 
 impl RecordDataDecodable<'_> for RecordTypeSet {
-    fn read_data(decoder: &mut BinDecoder<'_>, length: Restrict<u16>) -> Result<Self, DecodeError> {
+    fn read_data(decoder: &mut BinDecoder<'_>) -> Result<Self, DecodeError> {
         // 3.2.1.  Type Bit Maps Encoding
         //
         //  The encoding of the Type Bit Maps field is the same as that used by
@@ -167,8 +167,7 @@ impl RecordDataDecodable<'_> for RecordTypeSet {
         let mut state = BitMapReadState::Window;
 
         // loop through all the bytes in the bitmap
-        let bit_map_len = length.unverified();
-        let bytes = decoder.read_vec(bit_map_len as usize)?.unverified();
+        let bytes = decoder.read_vec_to_end().unverified();
         for current_byte in bytes.iter() {
             state = match state {
                 BitMapReadState::Window => BitMapReadState::Len {
@@ -189,13 +188,19 @@ impl RecordDataDecodable<'_> for RecordTypeSet {
                     for i in 0..8 {
                         // if the current_bytes most significant bit is set
                         if bit_map & 0b1000_0000 == 0b1000_0000 {
-                            // len - left is the block in the bitmap, times 8 for the bits, + the bit in the current_byte
-                            let low_byte: u8 = len
-                            .checked_sub(left.unverified(/*will fail as param in this call if invalid*/))
-                            .checked_mul(8)
-                            .checked_add(i)
-                            .map_err(|_| DecodeError::NsecBitmapOutOfBounds)?
-                            .unverified(/*any u8 is valid at this point*/);
+                            // Unwrap loop variable from Restrict<u8>. This is only used in checked
+                            // arithmetic below.
+                            let left = left.unverified();
+
+                            // len - left is the block in the bitmap, times 8 for the bits, + the
+                            // bit in the current_byte
+                            let low_byte: Restrict<u8> = len
+                                .checked_sub(left)
+                                .checked_mul(8)
+                                .checked_add(i)
+                                .map_err(|_| DecodeError::NsecBitmapOutOfBounds)?;
+                            // any u8 is valid at this point
+                            let low_byte = low_byte.unverified();
                             let rr_type: u16 = (u16::from(window) << 8) | u16::from(low_byte);
                             types.insert(RecordType::from(rr_type));
                         }
@@ -277,9 +282,7 @@ mod tests {
         let bytes = encoder.into_bytes();
 
         let mut decoder: BinDecoder<'_> = BinDecoder::new(bytes);
-        let restrict = Restrict::new(bytes.len() as u16);
-        let read_bit_map =
-            RecordTypeSet::read_data(&mut decoder, restrict).expect("Decoding error");
+        let read_bit_map = RecordTypeSet::read_data(&mut decoder).expect("Decoding error");
         assert_eq!(types, read_bit_map);
     }
 }

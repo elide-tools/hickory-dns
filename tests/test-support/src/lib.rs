@@ -15,18 +15,24 @@ use bytes::Buf;
 use futures_util::{AsyncRead, AsyncWrite};
 use hickory_net::{
     runtime::{DnsTcpStream, DnsUdpSocket, RuntimeProvider, TokioHandle, TokioTime},
+    tls::default_provider,
     xfer::Protocol,
 };
 use hickory_proto::{
     op::{Message, OpCode, Query, ResponseCode},
     rr::{
         Name, RData, Record, RecordType,
-        rdata::{A, NS, SOA},
+        rdata::{A, CNAME, NS, SOA, TXT},
     },
     serialize::binary::BinDecodable,
 };
 use metrics::{IntoLabels, Key, KeyName, SharedString, Unit};
 use metrics_util::{CompositeKey, MetricKind, debugging::DebugValue};
+use rcgen::{
+    BasicConstraints, Certificate, CertificateParams, CertifiedIssuer, DnType,
+    ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
+};
+use rustls::{pki_types::PrivatePkcs8KeyDer, sign::CertifiedKey};
 use tracing::{error, info};
 
 /// Registers a global default tracing subscriber when called for the first time. This is intended
@@ -116,6 +122,19 @@ impl MockRecord {
         }
     }
 
+    /// A CNAME record answering an A query for `rr_name`, aliasing it to `target`.
+    pub fn cname(server: IpAddr, rr_name: &Name, target: &Name) -> Self {
+        Self {
+            ns: server,
+            ttl: 3600,
+            query_name: rr_name.clone(),
+            query_type: RecordType::A,
+            record_name: rr_name.clone(),
+            record_data: RData::CNAME(CNAME(target.clone())),
+            section: MockResponseSection::Answer,
+        }
+    }
+
     pub fn ns(server: IpAddr, rr_name: &Name, ns_name: &Name) -> Self {
         Self {
             ns: server,
@@ -137,6 +156,20 @@ impl MockRecord {
             record_name: rr_name.clone(),
             record_data: RData::SOA(SOA::new(mname.clone(), rname.clone(), 1, 1, 1, 1, 1)),
             section: MockResponseSection::Authority,
+        }
+    }
+
+    pub fn txt(server: IpAddr, rr_name: &Name, txt_data: Vec<String>) -> Self {
+        Self {
+            ns: server,
+            query_name: rr_name.clone(),
+            query_type: RecordType::TXT,
+            ttl: 0,
+            record_name: rr_name.clone(),
+            record_data: RData::TXT(
+                TXT::new(txt_data.into_iter().map(|s| s.into_boxed_str())).unwrap(),
+            ),
+            section: MockResponseSection::Answer,
         }
     }
 
@@ -233,13 +266,17 @@ impl MockHandler for MockNetworkHandler {
     fn handle(&self, destination: IpAddr, protocol: Protocol, request: Message) -> Message {
         let Some(server_responses) = self.responses.get(&destination) else {
             error!(%destination, "unexpected destination IP address");
-            return Message::error_msg(request.id, request.op_code, ResponseCode::ServFail);
+            let mut msg = request.into_response();
+            msg.metadata.response_code = ResponseCode::ServFail;
+            return msg;
         };
         let query = &request.queries[0];
         info!(%destination, %query, "handling request");
         let Some(response) = server_responses.get(query) else {
             error!(%query, "unexpected query");
-            return Message::error_msg(request.id, request.op_code, ResponseCode::ServFail);
+            let mut msg = request.into_response();
+            msg.metadata.response_code = ResponseCode::ServFail;
+            return msg;
         };
         let mut response = response.clone();
         response.metadata.id = request.id;
@@ -565,7 +602,6 @@ impl MockQueryCache {
     }
 }
 
-#[expect(clippy::mutable_key_type)]
 pub fn assert_histogram_sample_count_eq(
     map: &HashMap<CompositeKey, (Option<Unit>, Option<SharedString>, DebugValue)>,
     name: impl Into<KeyName>,
@@ -588,7 +624,6 @@ pub fn assert_histogram_sample_count_eq(
     }
 }
 
-#[expect(clippy::mutable_key_type)]
 pub fn assert_counter_eq(
     map: &HashMap<CompositeKey, (Option<Unit>, Option<SharedString>, DebugValue)>,
     name: impl Into<KeyName>,
@@ -606,7 +641,6 @@ pub fn assert_counter_eq(
     assert_eq!(value, &DebugValue::Counter(expected));
 }
 
-#[expect(clippy::mutable_key_type)]
 pub fn assert_gauge_eq(
     map: &HashMap<CompositeKey, (Option<Unit>, Option<SharedString>, DebugValue)>,
     name: impl Into<KeyName>,
@@ -625,5 +659,46 @@ pub fn assert_gauge_eq(
         assert_eq!(gauge_val.into_inner(), expected as f64);
     } else {
         panic!("expected gauge value {expected}, got {value:?}")
+    }
+}
+
+/// A root certificate and a server certificate, for use in tests.
+pub struct TestCertificates {
+    /// Root certificate authority.
+    pub ca: CertifiedIssuer<'static, KeyPair>,
+    /// The server's leaf certificate.
+    pub leaf: Certificate,
+    /// The server's private key.
+    pub key: KeyPair,
+}
+
+impl TestCertificates {
+    /// Generate a root certificate and a server certificate, along with keys.
+    pub fn generate() -> Self {
+        let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "root.example.com");
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = Vec::from([
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::DigitalSignature,
+        ]);
+        let ca = CertifiedIssuer::self_signed(ca_params, KeyPair::generate().unwrap()).unwrap();
+
+        let mut leaf_params = CertificateParams::new(["ns.example.com".to_string()]).unwrap();
+        leaf_params.is_ca = IsCa::NoCa;
+        leaf_params.extended_key_usages = Vec::from([ExtendedKeyUsagePurpose::ServerAuth]);
+        let key = KeyPair::generate().unwrap();
+        let leaf = leaf_params.signed_by(&key, &ca).unwrap();
+
+        Self { ca, leaf, key }
+    }
+
+    /// Returns the certificate chain and the server's private key.
+    pub fn certified_key(&self) -> CertifiedKey {
+        let cert_chain = Vec::from([self.leaf.der().to_owned(), self.ca.der().to_owned()]);
+        let private_key_der = PrivatePkcs8KeyDer::from(self.key.serialize_der());
+        CertifiedKey::from_der(cert_chain, private_key_der.into(), &default_provider()).unwrap()
     }
 }

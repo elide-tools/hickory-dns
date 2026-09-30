@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
-use futures_util::stream::{Stream, StreamExt};
+use futures_util::stream::Stream;
 use h2::client::SendRequest;
 use http::header::{self, CONTENT_LENGTH};
 use http::{Method, Request};
@@ -29,7 +29,7 @@ use tokio_rustls::TlsConnector;
 use tracing::{debug, warn};
 
 use crate::error::NetError;
-use crate::http::{RequestContext, SetHeaders, Version};
+use crate::http::{RequestContext, SetHeaders, Version, fetch_body};
 use crate::proto::op::{DnsRequest, DnsResponse};
 use crate::runtime::iocompat::AsyncIoStdAsTokio;
 use crate::runtime::{DnsTcpStream, RuntimeProvider, Spawn};
@@ -299,33 +299,18 @@ async fn send(
     message: Bytes,
     cx: Arc<RequestContext>,
 ) -> Result<DnsResponse, NetError> {
-    let mut h2 = match h2.ready().await {
-        Ok(h2) => h2,
-        Err(err) => {
-            // TODO: make specific error
-            return Err(NetError::from(format!("h2 send_request error: {err}")));
-        }
-    };
+    let mut h2 = h2.ready().await?;
 
     // build up the http request
-    let request = cx
-        .build(message.remaining())
-        .map_err(|err| NetError::from(format!("bad http request: {err}")))?;
+    let request = cx.build(message.remaining())?;
 
     debug!("request: {:#?}", request);
 
     // Send the request
-    let (response_future, mut send_stream) = h2
-        .send_request(request, false)
-        .map_err(|err| NetError::from(format!("h2 send_request error: {err}")))?;
+    let (response_future, mut send_stream) = h2.send_request(request, false)?;
+    send_stream.send_data(message, true)?;
 
-    send_stream
-        .send_data(message, true)
-        .map_err(|e| NetError::from(format!("h2 send_data error: {e}")))?;
-
-    let mut response_stream = response_future
-        .await
-        .map_err(|err| NetError::from(format!("received a stream error: {err}")))?;
+    let mut response_stream = response_future.await?;
 
     debug!("got response: {:#?}", response_stream);
 
@@ -340,38 +325,8 @@ async fn send(
         .transpose()
         .map_err(|e| NetError::from(format!("bad headers received: {e}")))?;
 
-    // TODO: what is a good max here?
-    // clamp(512, 4096) says make sure it is at least 512 bytes, and min 4096 says it is at most 4k
-    // just a little protection from malicious actors.
-    let mut response_bytes =
-        BytesMut::with_capacity(content_length.unwrap_or(512).clamp(512, 4_096));
-
-    while let Some(partial_bytes) = response_stream.body_mut().data().await {
-        let partial_bytes =
-            partial_bytes.map_err(|e| NetError::from(format!("bad http request: {e}")))?;
-
-        debug!("got bytes: {}", partial_bytes.len());
-        response_bytes.extend(partial_bytes);
-
-        // assert the length
-        if let Some(content_length) = content_length {
-            if response_bytes.len() >= content_length {
-                break;
-            }
-        }
-    }
-
-    // assert the length
-    if let Some(content_length) = content_length {
-        if response_bytes.len() != content_length {
-            // TODO: make explicit error type
-            return Err(NetError::from(format!(
-                "expected byte length: {}, got: {}",
-                content_length,
-                response_bytes.len()
-            )));
-        }
-    }
+    // read the response body
+    let response_bytes = fetch_body(response_stream.body_mut(), content_length).await?;
 
     // Was it a successful request?
     if !response_stream.status().is_success() {
@@ -447,45 +402,8 @@ where
 
     match *request.method() {
         Method::GET => Err(format!("GET unimplemented: {}", request.method()).into()),
-        Method::POST => message_from_post(request.into_body(), content_length).await,
+        Method::POST => fetch_body(request.into_body(), content_length).await,
         _ => Err(format!("bad method: {}", request.method()).into()),
-    }
-}
-
-/// Deserialize the message from a POST message
-pub(crate) async fn message_from_post<R>(
-    mut request_stream: R,
-    length: Option<usize>,
-) -> Result<BytesMut, NetError>
-where
-    R: Stream<Item = Result<Bytes, h2::Error>> + 'static + Send + Debug + Unpin,
-{
-    let mut bytes = BytesMut::with_capacity(length.unwrap_or(0).clamp(512, 4_096));
-
-    loop {
-        match request_stream.next().await {
-            Some(Ok(mut frame)) => bytes.extend_from_slice(&frame.split_off(0)),
-            Some(Err(err)) => return Err(err.into()),
-            None => {
-                return if let Some(length) = length {
-                    // wait until we have all the bytes
-                    if bytes.len() == length {
-                        Ok(bytes)
-                    } else {
-                        Err("not all bytes received".into())
-                    }
-                } else {
-                    Ok(bytes)
-                };
-            }
-        };
-
-        if let Some(length) = length {
-            // wait until we have all the bytes
-            if bytes.len() == length {
-                return Ok(bytes);
-            }
-        }
     }
 }
 

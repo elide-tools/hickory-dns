@@ -7,6 +7,13 @@
 
 //! `Server` component for hosting a domain name servers operations.
 
+#[cfg(any(
+    feature = "__tls",
+    feature = "__quic",
+    feature = "__https",
+    feature = "__h3"
+))]
+use std::future::Future;
 use std::{
     fmt, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -19,8 +26,13 @@ use futures_util::StreamExt;
 use ipnet::IpNet;
 #[cfg(feature = "__tls")]
 use rustls::{ServerConfig, server::ResolvesServerCert};
-#[cfg(feature = "__tls")]
-use tokio::time::timeout;
+#[cfg(any(
+    feature = "__tls",
+    feature = "__quic",
+    feature = "__https",
+    feature = "__h3"
+))]
+use tokio::time::{error::Elapsed, timeout};
 use tokio::{net, task::JoinSet};
 #[cfg(feature = "__tls")]
 use tokio_rustls::TlsAcceptor;
@@ -115,20 +127,20 @@ impl<T: RequestHandler> Server<T> {
     ///
     /// # Arguments
     /// * `listener` - a bound TCP socket
-    /// * `timeout` - timeout duration of incoming requests, any connection that does not send
-    ///   requests within this time period will be closed. In the future it should be
+    /// * `stream_timeout` - timeout duration of incoming requests, any connection that does not
+    ///   send requests within this time period will be closed. In the future it should be
     ///   possible to create long-lived queries, but these should be from trusted sources
     ///   only, this would require some type of whitelisting.
     /// * `response_buffer_size` - size of the buffer for outgoing responses per connection
     pub fn register_listener(
         &mut self,
         listener: net::TcpListener,
-        timeout: Duration,
+        stream_timeout: Option<Duration>,
         response_buffer_size: usize,
     ) {
         self.join_set.spawn_local(handle_tcp(
             listener,
-            timeout,
+            stream_timeout,
             response_buffer_size,
             self.context.clone(),
         ));
@@ -145,8 +157,9 @@ impl<T: RequestHandler> Server<T> {
     ///
     /// # Arguments
     /// * `listener` - a bound TCP (needs to be on a different port from standard TCP connections) socket
-    /// * `timeout` - timeout duration of incoming requests, any connection that does not send
-    ///   requests within this time period will be closed. In the future it should be
+    /// * `handshake_timeout` - timeout for performing TLS handshakes
+    /// * `stream_timeout` - timeout duration of incoming requests, any connection that does not
+    ///   send requests within this time period will be closed. In the future it should be
     ///   possible to create long-lived queries, but these should be from trusted sources
     ///   only, this would require some type of whitelisting.
     /// * `tls_config` - rustls server config
@@ -154,13 +167,15 @@ impl<T: RequestHandler> Server<T> {
     pub fn register_tls_listener_with_tls_config(
         &mut self,
         listener: net::TcpListener,
-        handshake_timeout: Duration,
+        handshake_timeout: Option<Duration>,
+        stream_timeout: Option<Duration>,
         tls_config: Arc<ServerConfig>,
     ) -> io::Result<()> {
         self.join_set.spawn_local(handle_tls(
             listener,
             tls_config,
             handshake_timeout,
+            stream_timeout,
             self.context.clone(),
         ));
         Ok(())
@@ -174,8 +189,9 @@ impl<T: RequestHandler> Server<T> {
     ///
     /// # Arguments
     /// * `listener` - a bound TCP (needs to be on a different port from standard TCP connections) socket
-    /// * `timeout` - timeout duration of incoming requests, any connection that does not send
-    ///   requests within this time period will be closed. In the future it should be
+    /// * `handshake_timeout` - timeout for performing TLS handshakes
+    /// * `stream_timeout` - timeout duration of incoming requests, any connection that does not
+    ///   send requests within this time period will be closed. In the future it should be
     ///   possible to create long-lived queries, but these should be from trusted sources
     ///   only, this would require some type of whitelisting.
     /// * `server_cert_resolver` - resolver for the certificate and key used to announce to clients
@@ -183,13 +199,15 @@ impl<T: RequestHandler> Server<T> {
     pub fn register_tls_listener(
         &mut self,
         listener: net::TcpListener,
-        timeout: Duration,
+        handshake_timeout: Option<Duration>,
+        stream_timeout: Option<Duration>,
         server_cert_resolver: Arc<dyn ResolvesServerCert>,
     ) -> io::Result<()> {
         Self::register_tls_listener_with_tls_config(
             self,
             listener,
-            timeout,
+            handshake_timeout,
+            stream_timeout,
             Arc::new(default_tls_server_config(b"dot", server_cert_resolver)?),
         )
     }
@@ -202,19 +220,20 @@ impl<T: RequestHandler> Server<T> {
     ///
     /// # Arguments
     /// * `listener` - a bound TCP (needs to be on a different port from standard TCP connections) socket
-    /// * `handshake_timeout` - timeout duration of incoming requests, any connection that does not send
-    ///   requests within this time period will be closed. In the future it should be
-    ///   possible to create long-lived queries, but these should be from trusted sources
-    ///   only, this would require some type of whitelisting.
+    /// * `handshake_timeout` - timeout for performing TLS handshakes
+    /// * `idle_timeout` - timeout before closing an idle connection
+    /// * `request_timeout` - timeout for receiving a complete request over a request stream
     /// * `server_cert_resolver` - resolver for the certificate and key used to announce to clients
     /// * `dns_hostname` - the DNS hostname of the H2 server.
     /// * `http_endpoint` - the HTTP endpoint of the H2 server.
     #[cfg(feature = "__https")]
+    #[allow(clippy::too_many_arguments)]
     pub fn register_https_listener(
         &mut self,
         listener: net::TcpListener,
-        // TODO: need to set a timeout between requests.
-        handshake_timeout: Duration,
+        handshake_timeout: Option<Duration>,
+        idle_timeout: Option<Duration>,
+        request_timeout: Option<Duration>,
         server_cert_resolver: Arc<dyn ResolvesServerCert>,
         dns_hostname: Option<String>,
         http_endpoint: String,
@@ -222,6 +241,8 @@ impl<T: RequestHandler> Server<T> {
         self.join_set.spawn_local(h2_handler::handle_h2(
             listener,
             handshake_timeout,
+            idle_timeout,
+            request_timeout,
             server_cert_resolver,
             dns_hostname,
             http_endpoint,
@@ -242,32 +263,34 @@ impl<T: RequestHandler> Server<T> {
     ///
     /// # Arguments
     /// * `listener` - a bound TCP (needs to be on a different port from standard TCP connections) socket
-    /// * `handshake_timeout` - timeout duration of incoming requests, any connection that does not send
-    ///   requests within this time period will be closed. In the future it should be
-    ///   possible to create long-lived queries, but these should be from trusted sources
-    ///   only, this would require some type of whitelisting.
+    /// * `handshake_timeout` - timeout for performing TLS handshakes
+    /// * `idle_timeout` - timeout before closing an idle connection
+    /// * `request_timeout` - timeout for receiving a complete request over a request stream
     /// * `tls_config` - a customized `ServerConfig` to use for TLS.
     /// * `dns_hostname` - the DNS hostname of the H2 server.
     /// * `http_endpoint` - the HTTP endpoint of the H2 server.
     #[cfg(feature = "__https")]
+    #[allow(clippy::too_many_arguments)]
     pub fn register_https_listener_with_tls_config(
         &mut self,
         listener: net::TcpListener,
-        // TODO: need to set a timeout between requests.
-        handshake_timeout: Duration,
+        handshake_timeout: Option<Duration>,
+        idle_timeout: Option<Duration>,
+        request_timeout: Option<Duration>,
         tls_config: Arc<ServerConfig>,
         dns_hostname: Option<String>,
         http_endpoint: String,
     ) -> io::Result<()> {
-        self.join_set
-            .spawn_local(h2_handler::handle_h2_with_acceptor(
-                listener,
-                handshake_timeout,
-                TlsAcceptor::from(tls_config),
-                dns_hostname,
-                http_endpoint,
-                self.context.clone(),
-            ));
+        self.join_set.spawn_local(h2_handler::handle_h2_with_acceptor(
+            listener,
+            handshake_timeout,
+            idle_timeout,
+            request_timeout,
+            TlsAcceptor::from(tls_config),
+            dns_hostname,
+            http_endpoint,
+            self.context.clone(),
+        ));
         Ok(())
     }
 
@@ -279,23 +302,29 @@ impl<T: RequestHandler> Server<T> {
     ///
     /// # Arguments
     /// * `socket` - a bound UDP socket
-    /// * `timeout` - timeout duration of incoming requests, any connection that does not send
-    ///   requests within this time period will be closed. In the future it should be
-    ///   possible to create long-lived queries, but these should be from trusted sources
-    ///   only, this would require some type of whitelisting.
+    /// * `handshake_timeout` - timeout for performing QUIC handshakes
+    /// * `idle_timeout` - timeout before closing an idle connection
+    /// * `request_timeout` - timeout for receiving a complete request over a stream
     /// * `server_cert_resolver` - resolver for certificate and key used to announce to clients
     /// * `dns_hostname` - the DNS hostname of the DoQ server.
     #[cfg(feature = "__quic")]
     pub fn register_quic_listener(
         &mut self,
         socket: net::UdpSocket,
-        // TODO: need to set a timeout between requests.
-        _timeout: Duration,
+        handshake_timeout: Option<Duration>,
+        idle_timeout: Option<Duration>,
+        request_timeout: Option<Duration>,
         server_cert_resolver: Arc<dyn ResolvesServerCert>,
     ) -> io::Result<()> {
         let cx = self.context.clone();
-        self.join_set
-            .spawn_local(quic_handler::handle_quic(socket, server_cert_resolver, cx));
+        self.join_set.spawn_local(quic_handler::handle_quic(
+            socket,
+            handshake_timeout,
+            idle_timeout,
+            request_timeout,
+            server_cert_resolver,
+            cx,
+        ));
         Ok(())
     }
 
@@ -311,27 +340,29 @@ impl<T: RequestHandler> Server<T> {
     ///
     /// # Arguments
     /// * `socket` - a bound UDP socket
-    /// * `timeout` - timeout duration of incoming requests, any connection that does not send
-    ///   requests within this time period will be closed. In the future it should be
-    ///   possible to create long-lived queries, but these should be from trusted sources
-    ///   only, this would require some type of whitelisting.
+    /// * `handshake_timeout` - timeout for performing QUIC handshakes
+    /// * `idle_timeout` - timeout before closing an idle connection
+    /// * `request_timeout` - timeout for receiving a complete request over a stream
     /// * `tls_config` - a customized ServerConfig to use for TLS.
     /// * `dns_hostname` - the DNS hostname of the DoQ server.
     #[cfg(feature = "__quic")]
     pub fn register_quic_listener_and_tls_config(
         &mut self,
         socket: net::UdpSocket,
-        // TODO: need to set a timeout between requests.
-        _timeout: Duration,
+        handshake_timeout: Option<Duration>,
+        idle_timeout: Option<Duration>,
+        request_timeout: Option<Duration>,
         tls_config: Arc<ServerConfig>,
     ) -> Result<(), NetError> {
         let cx = self.context.clone();
 
-        self.join_set
-            .spawn_local(quic_handler::handle_quic_with_server(
-                QuicServer::with_socket_and_tls_config(socket, tls_config)?,
-                cx,
-            ));
+        self.join_set.spawn_local(quic_handler::handle_quic_with_server(
+            QuicServer::with_socket_and_tls_config(socket, tls_config)?,
+            handshake_timeout,
+            idle_timeout,
+            request_timeout,
+            cx,
+        ));
         Ok(())
     }
 
@@ -343,22 +374,25 @@ impl<T: RequestHandler> Server<T> {
     ///
     /// # Arguments
     /// * `listener` - a bound TCP (needs to be on a different port from standard TCP connections) socket
-    /// * `timeout` - timeout duration of incoming requests, any connection that does not send
-    ///   requests within this time period will be closed. In the future it should be
-    ///   possible to create long-lived queries, but these should be from trusted sources
-    ///   only, this would require some type of whitelisting.
+    /// * `handshake_timeout` - timeout for performing QUIC handshakes
+    /// * `idle_timeout` - timeout before closing an idle connection
+    /// * `request_timeout` - timeout for receiving a complete request over a stream
     /// * `server_cert_resolver` - resolver for certificate and key used to announce to clients
     #[cfg(feature = "__h3")]
     pub fn register_h3_listener(
         &mut self,
         socket: net::UdpSocket,
-        // TODO: need to set a timeout between requests.
-        _timeout: Duration,
+        handshake_timeout: Option<Duration>,
+        idle_timeout: Option<Duration>,
+        request_timeout: Option<Duration>,
         server_cert_resolver: Arc<dyn ResolvesServerCert>,
         dns_hostname: Option<String>,
     ) -> io::Result<()> {
         self.join_set.spawn_local(h3_handler::handle_h3(
             socket,
+            handshake_timeout,
+            idle_timeout,
+            request_timeout,
             server_cert_resolver,
             dns_hostname,
             self.context.clone(),
@@ -378,22 +412,25 @@ impl<T: RequestHandler> Server<T> {
     ///
     /// # Arguments
     /// * `listener` - a bound TCP (needs to be on a different port from standard TCP connections) socket
-    /// * `timeout` - timeout duration of incoming requests, any connection that does not send
-    ///   requests within this time period will be closed. In the future it should be
-    ///   possible to create long-lived queries, but these should be from trusted sources
-    ///   only, this would require some type of whitelisting.
+    /// * `handshake_timeout` - timeout for performing QUIC handshakes
+    /// * `idle_timeout` - timeout before closing an idle connection
+    /// * `request_timeout` - timeout for receiving a complete request over a stream
     /// * `tls_config` - a customized ServerConfig to use for TLS.
     #[cfg(feature = "__h3")]
     pub fn register_h3_listener_with_tls_config(
         &mut self,
         socket: net::UdpSocket,
-        // TODO: need to set a timeout between requests.
-        _timeout: Duration,
+        handshake_timeout: Option<Duration>,
+        idle_timeout: Option<Duration>,
+        request_timeout: Option<Duration>,
         tls_config: Arc<ServerConfig>,
         dns_hostname: Option<String>,
     ) -> Result<(), NetError> {
         self.join_set.spawn_local(h3_handler::handle_h3_with_server(
             H3Server::with_socket_and_tls_config(socket, tls_config)?,
+            handshake_timeout,
+            idle_timeout,
+            request_timeout,
             dns_hostname,
             self.context.clone(),
         ));
@@ -451,15 +488,16 @@ async fn handle_udp(
 
     let mut inner_join_set = JoinSet::new();
     loop {
-        let message = tokio::select! {
-            message = stream.next() => match message {
-                None => break,
-                Some(message) => message,
-            },
-            _ = cx.shutdown.cancelled() => break,
+        let Some(option) = cx.shutdown.run_until_cancelled(stream.next()).await else {
+            // Graceful shutdown
+            break;
+        };
+        let Some(message_res) = option else {
+            // End of stream
+            break;
         };
 
-        let message = match message {
+        let message = match message_res {
             Err(error) => {
                 warn!(%error, "error receiving message on udp_socket");
                 if is_unrecoverable_socket_error(&error) {
@@ -503,28 +541,26 @@ async fn handle_udp(
 
 async fn handle_tcp(
     listener: net::TcpListener,
-    timeout: Duration,
+    stream_timeout: Option<Duration>,
     response_buffer_size: usize,
     cx: Arc<ServerContext<impl RequestHandler>>,
 ) -> Result<(), NetError> {
     debug!("register tcp: {listener:?}");
     let mut inner_join_set = JoinSet::new();
     loop {
-        let (tcp_stream, src_addr) = tokio::select! {
-            tcp_stream = listener.accept() => match tcp_stream {
-                Ok((t, s)) => (t, s),
-                Err(error) => {
-                    debug!(%error, "error receiving TCP tcp_stream error");
-                    if is_unrecoverable_socket_error(&error) {
-                        break;
-                    }
-                    continue;
-                },
-            },
-            _ = cx.shutdown.cancelled() => {
-                // A graceful shutdown was initiated. Break out of the loop.
-                break;
-            },
+        let Some(result) = cx.shutdown.run_until_cancelled(listener.accept()).await else {
+            // A graceful shutdown was initiated. Break out of the loop.
+            break;
+        };
+        let (tcp_stream, src_addr) = match result {
+            Ok((tcp_stream, src_addr)) => (tcp_stream, src_addr),
+            Err(error) => {
+                debug!(%error, "error receiving TCP tcp_stream error");
+                if is_unrecoverable_socket_error(&error) {
+                    break;
+                }
+                continue;
+            }
         };
 
         // verify that the src address is safe for responses
@@ -546,7 +582,7 @@ async fn handle_tcp(
                 src_addr,
                 response_buffer_size,
             );
-            let mut timeout_stream = TimeoutStream::new(buf_stream, timeout);
+            let mut timeout_stream = TimeoutStream::new(buf_stream, stream_timeout);
 
             while let Some(message) = timeout_stream.next().await {
                 let message = match message {
@@ -578,7 +614,8 @@ async fn handle_tcp(
 async fn handle_tls(
     listener: net::TcpListener,
     tls_config: Arc<ServerConfig>,
-    handshake_timeout: Duration,
+    handshake_timeout: Option<Duration>,
+    stream_timeout: Option<Duration>,
     cx: Arc<ServerContext<impl RequestHandler>>,
 ) -> Result<(), NetError> {
     debug!(?listener, "registered tls");
@@ -586,21 +623,19 @@ async fn handle_tls(
 
     let mut inner_join_set = JoinSet::new();
     loop {
-        let (tcp_stream, src_addr) = tokio::select! {
-            tcp_stream = listener.accept() => match tcp_stream {
-                Ok((t, s)) => (t, s),
-                Err(error) => {
-                    debug!(%error, "error receiving TLS tcp_stream error");
-                    if is_unrecoverable_socket_error(&error) {
-                        break;
-                    }
-                    continue;
-                },
-            },
-            _ = cx.shutdown.cancelled() => {
-                // A graceful shutdown was initiated. Break out of the loop.
-                break;
-            },
+        let Some(result) = cx.shutdown.run_until_cancelled(listener.accept()).await else {
+            // A graceful shutdown was initiated. Break out of the loop.
+            break;
+        };
+        let (tcp_stream, src_addr) = match result {
+            Ok((tcp_stream, src_addr)) => (tcp_stream, src_addr),
+            Err(error) => {
+                debug!(%error, "error receiving TLS tcp_stream error");
+                if is_unrecoverable_socket_error(&error) {
+                    break;
+                }
+                continue;
+            }
         };
 
         // verify that the src address is safe for responses
@@ -619,7 +654,8 @@ async fn handle_tls(
             debug!(%src_addr, "starting TLS request");
 
             // perform the TLS
-            let Ok(tls_stream) = timeout(handshake_timeout, tls_acceptor.accept(tcp_stream)).await
+            let Ok(tls_stream) =
+                optional_timeout(handshake_timeout, tls_acceptor.accept(tcp_stream)).await
             else {
                 warn!("tls timeout expired during handshake");
                 return;
@@ -634,7 +670,7 @@ async fn handle_tls(
             };
             debug!(%src_addr, "accepted TLS request");
             let (buf_stream, stream_handle) = tls_from_stream(tls_stream, src_addr);
-            let mut timeout_stream = TimeoutStream::new(buf_stream, handshake_timeout);
+            let mut timeout_stream = TimeoutStream::new(buf_stream, stream_timeout);
             while let Some(message) = timeout_stream.next().await {
                 let message = match message {
                     Ok(message) => message,
@@ -899,7 +935,6 @@ async fn error_response_handler(
     }
 }
 
-#[derive(Clone)]
 pub(super) struct ReportingResponseHandler<R: ResponseHandler> {
     pub(super) request_meta: Metadata,
     query: Option<LowerQuery>,
@@ -1011,11 +1046,26 @@ fn sanitize_src_address(src: SocketAddr) -> Result<(), String> {
     }
 }
 
+/// Returns `true` if an `accept()` error means the listener itself is no longer usable.
 fn is_unrecoverable_socket_error(err: &io::Error) -> bool {
-    matches!(
-        err.kind(),
-        io::ErrorKind::NotConnected | io::ErrorKind::ConnectionAborted
-    )
+    matches!(err.kind(), io::ErrorKind::NotConnected)
+}
+
+/// Optionally applies a timeout to a future.
+#[cfg(any(
+    feature = "__tls",
+    feature = "__quic",
+    feature = "__https",
+    feature = "__h3"
+))]
+async fn optional_timeout<T>(
+    timeout_opt: Option<Duration>,
+    future: impl Future<Output = T>,
+) -> Result<T, Elapsed> {
+    match timeout_opt {
+        Some(timeout_duration) => timeout(timeout_duration, future).await,
+        None => Ok(future.await),
+    }
 }
 
 #[cfg(test)]
@@ -1024,11 +1074,10 @@ mod tests {
     use crate::zone_handler::Catalog;
     use futures_util::future;
     #[cfg(feature = "__tls")]
-    use rustls::{
-        pki_types::{CertificateDer, PrivateKeyDer},
-        sign::{CertifiedKey, SingleCertAndKey},
-    };
+    use rustls::sign::SingleCertAndKey;
     use std::net::SocketAddr;
+    #[cfg(feature = "__tls")]
+    use test_support::TestCertificates;
     use test_support::subscribe;
     use tokio::net::{TcpListener, UdpSocket};
     use tokio::time::timeout;
@@ -1144,7 +1193,7 @@ mod tests {
             server.register_socket(UdpSocket::bind(self.udp_addr).await.unwrap());
             server.register_listener(
                 TcpListener::bind(self.tcp_addr).await.unwrap(),
-                Duration::from_secs(1),
+                Some(Duration::from_secs(1)),
                 32,
             );
 
@@ -1154,7 +1203,8 @@ mod tests {
                 server
                     .register_tls_listener(
                         TcpListener::bind(self.rustls_addr).await.unwrap(),
-                        Duration::from_secs(30),
+                        Some(Duration::from_secs(30)),
+                        Some(Duration::from_secs(30)),
                         cert_key,
                     )
                     .unwrap();
@@ -1166,7 +1216,9 @@ mod tests {
                 server
                     .register_https_listener(
                         TcpListener::bind(self.https_rustls_addr).await.unwrap(),
-                        Duration::from_secs(1),
+                        Some(Duration::from_secs(1)),
+                        Some(Duration::from_secs(1)),
+                        Some(Duration::from_secs(1)),
                         cert_key,
                         None,
                         "/dns-query".into(),
@@ -1180,7 +1232,9 @@ mod tests {
                 server
                     .register_quic_listener(
                         UdpSocket::bind(self.quic_addr).await.unwrap(),
-                        Duration::from_secs(1),
+                        Some(Duration::from_secs(1)),
+                        Some(Duration::from_secs(1)),
+                        Some(Duration::from_secs(1)),
                         cert_key,
                     )
                     .unwrap();
@@ -1192,7 +1246,9 @@ mod tests {
                 server
                     .register_h3_listener(
                         UdpSocket::bind(self.h3_addr).await.unwrap(),
-                        Duration::from_secs(1),
+                        Some(Duration::from_secs(1)),
+                        Some(Duration::from_secs(1)),
+                        Some(Duration::from_secs(1)),
                         cert_key,
                         None,
                     )
@@ -1216,21 +1272,9 @@ mod tests {
 
     #[cfg(feature = "__tls")]
     fn rustls_cert_key() -> Arc<dyn ResolvesServerCert> {
-        use rustls::pki_types::pem::PemObject;
-        use std::env;
-
-        let server_path = env::var("TDNS_WORKSPACE_ROOT").unwrap_or_else(|_| "../..".to_owned());
-        let cert_chain =
-            CertificateDer::pem_file_iter(format!("{server_path}/tests/test-data/cert.pem"))
-                .unwrap()
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap();
-
-        let key = PrivateKeyDer::from_pem_file(format!("{server_path}/tests/test-data/cert.key"))
-            .unwrap();
-
-        let certified_key = CertifiedKey::from_der(cert_chain, key, &default_provider()).unwrap();
-        Arc::new(SingleCertAndKey::from(certified_key))
+        Arc::new(SingleCertAndKey::from(
+            TestCertificates::generate().certified_key(),
+        ))
     }
 
     #[test]
